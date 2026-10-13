@@ -194,6 +194,11 @@ impl App {
             match event.result {
                 Ok(change) => {
                     if change == byakko_core::contract::DeviceChange::Configuration {
+                        if self.recording.cancel_pending() {
+                            self.notice =
+                                "Recording cancelled because the keyboard configuration changed. Start recording again."
+                                    .into();
+                        }
                         self.session.configuration_changed();
                         if let Some(worker) = self.link.executor() {
                             worker.cancel_catalog();

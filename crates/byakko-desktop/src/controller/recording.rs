@@ -35,6 +35,10 @@ impl Controller {
         self.requested.is_some()
     }
 
+    pub fn cancel_pending(&mut self) -> bool {
+        self.requested.take().is_some()
+    }
+
     pub fn update(
         &mut self,
         message: Message,

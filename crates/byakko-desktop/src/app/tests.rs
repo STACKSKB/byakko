@@ -1041,6 +1041,54 @@ fn recording_waits_for_catalog_completion_and_focus_can_cancel_the_request() {
 }
 
 #[test]
+fn configuration_event_cancels_pending_recording_without_losing_the_refresh() {
+    use byakko_core::contract::{CompletionPayload, DeviceChange};
+
+    let (mut app, reads) = ready_to_record();
+    let before = reads.load(Ordering::SeqCst);
+    let catalog = app.session.request_macro_catalog().unwrap();
+    let _ = app.update(Message::Record(recording::Message::Start));
+    assert!(app.recording.pending());
+
+    let Connection::Connected { generation } = *app.session.connection() else {
+        panic!("notification test needs a connection")
+    };
+    let _ = app.update(Message::DeviceEvent(byakko_devices::notifications::Event {
+        generation: generation - 1,
+        result: Ok(DeviceChange::Configuration),
+    }));
+    assert!(app.recording.pending());
+    assert!(app.session.catalog_scanning());
+
+    notify(&mut app, DeviceChange::Configuration);
+    assert!(!app.recording.pending());
+    assert!(!app.session.catalog_scanning());
+    assert!(!app.session.recording());
+    assert!(app.observation.queued());
+    assert!(app.notice.starts_with("Recording cancelled"));
+
+    let _ = app.complete(catalog.map(|_| CompletionPayload::ReadMacroCatalog {
+        result: Err("Cancelled".into()),
+    }));
+    assert!(!app.recording.pending());
+    assert!(!app.session.recording());
+    assert!(app.observation.queued());
+
+    let _ = app.update(Message::Page(Page::Settings));
+    assert_eq!(app.page, Page::Settings);
+    let _ = app.update(Message::Record(recording::Message::Start));
+    assert!(app.session.recording());
+    observe_due(&mut app);
+    assert!(app.observation.queued());
+    assert_eq!(reads.load(Ordering::SeqCst), before);
+    let _ = app.update(Message::Record(recording::Message::Stop));
+    observe_due(&mut app);
+    drain(&mut app);
+    assert!(!app.observation.queued());
+    assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+}
+
+#[test]
 fn recording_preferences_preserve_unsubmitted_macro_fields() {
     let (mut app, _) = ready_to_record();
     let _ = app.update(Message::Macros(macros::Message::Repeat("23".into())));
