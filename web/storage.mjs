@@ -16,9 +16,17 @@ export class BackupStore {
       request.onsuccess = () => {
         const database = request.result;
         database.onversionchange = () => database.close();
+        // A blocked upgrade can finish after the caller has seen its recovery instruction.
+        // Reuse that successful open when the caller retries, without opening another DB.
+        this.#database = Promise.resolve(database);
         resolve(database);
       };
-      request.onerror = () => reject(request.error);
+      request.onerror = () => {
+        // If blocking was reported first, later attempts should see the final open error.
+        this.#database = Promise.reject(request.error);
+        this.#database.catch(() => {});
+        reject(request.error);
+      };
       request.onblocked = () => reject(new Error("Close other Byakko tabs to open backup storage."));
     });
     // An unavailable store is reported when a save requests its backup.
