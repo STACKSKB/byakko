@@ -185,7 +185,7 @@ pub fn save_new(
     names: &BTreeMap<String, String>,
 ) -> Result<PathBuf, String> {
     let bytes = encode(backend_id, slots, names)?;
-    fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    super::create_dir_all_durable(directory).map_err(|error| error.to_string())?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| error.to_string())?

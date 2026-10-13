@@ -110,7 +110,7 @@ pub fn save(directory: &Path, preferences: &Preferences) -> Result<(), String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err("Appearance preferences exceed 8 KiB".into());
     }
-    fs::create_dir_all(directory)
+    super::create_dir_all_durable(directory)
         .map_err(|error| format!("Could not create {}: {error}", directory.display()))?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

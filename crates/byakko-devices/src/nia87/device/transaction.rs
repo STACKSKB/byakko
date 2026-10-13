@@ -57,7 +57,7 @@ pub(super) fn save_custom_backup(
     stem: &str,
     write: impl FnOnce(&mut std::fs::File) -> Result<()>,
 ) -> Result<DurableBackup> {
-    std::fs::create_dir_all(directory)?;
+    crate::storage::create_dir_all_durable(directory)?;
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let path = directory.join(format!("{stem}-{stamp}.json"));
     let mut file = std::fs::OpenOptions::new()
@@ -66,6 +66,8 @@ pub(super) fn save_custom_backup(
         .open(&path)?;
     write(&mut file)?;
     file.sync_all()?;
+    #[cfg(target_os = "linux")]
+    crate::storage::sync_directory(directory)?;
     Ok(DurableBackup { path, stamp })
 }
 
@@ -377,6 +379,30 @@ mod tests {
         })();
         assert!(!transaction.unwrap_err().to_string().is_empty());
         assert!(!setter_called);
+    }
+
+    #[test]
+    fn appearance_created_directory_then_nested_backup_returns_token() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("byakko-backup-{}-{stamp}", std::process::id()));
+        crate::storage::appearance::save(&root, &Default::default()).unwrap();
+        let directory = root.join("new-parent").join("new-backups");
+
+        let backup = save_encoded_backup(&directory, "before", b"original bytes").unwrap();
+        assert_eq!(backup.path().parent(), Some(directory.as_path()));
+        assert_eq!(std::fs::read(backup.path()).unwrap(), b"original bytes");
+
+        let existing_directory_backup =
+            save_encoded_backup(&directory, "another-before", b"other bytes").unwrap();
+        assert_eq!(
+            std::fs::read(existing_directory_backup.path()).unwrap(),
+            b"other bytes"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

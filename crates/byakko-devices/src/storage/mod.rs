@@ -6,7 +6,40 @@ pub mod macros;
 pub use json::{
     load_json, read_bytes, read_json, reserve_new, save_new_json, write_json, write_new,
 };
-use std::{ffi::OsString, io, path::PathBuf};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
+
+/// Create a directory and publish its path before it is used as durable storage.
+/// Sync existing ancestors too: an earlier failed sync may have left a new
+/// directory visible without making its name durable.
+pub(crate) fn create_dir_all_durable(directory: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let absolute = if directory.is_absolute() {
+        directory.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(directory)
+    };
+
+    std::fs::create_dir_all(directory)?;
+    #[cfg(target_os = "linux")]
+    for ancestor in absolute.ancestors() {
+        sync_directory(ancestor)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
+    let path = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    std::fs::File::open(path)?.sync_all()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Platform {
@@ -85,14 +118,22 @@ pub fn user_data_dir() -> Result<PathBuf, String> {
 pub fn prepare_user_data_dir() -> io::Result<PathBuf> {
     let path =
         user_data_dir().map_err(|message| io::Error::new(io::ErrorKind::NotFound, message))?;
-    std::fs::create_dir_all(&path)?;
-    std::fs::create_dir_all(path.join("backups"))?;
+    create_dir_all_durable(&path)?;
+    create_dir_all_durable(&path.join("backups"))?;
     Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_durable_directory_means_current_directory_without_changing_it() {
+        let current = std::env::current_dir().unwrap();
+        create_dir_all_durable(Path::new("")).unwrap();
+        assert_eq!(std::env::current_dir().unwrap(), current);
+    }
+
     fn env<'a>(values: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         move |key| {
             values
