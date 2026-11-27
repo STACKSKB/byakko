@@ -10,6 +10,8 @@ const indigoKeys = new Set(["Esc", "F5", "F6", "F7", "F8", "PrtSc", "ScrLk", "Pa
 
 export function createKeyboard({ doc, selectLayer, selectKey, redraw }) {
   function render(keyboard, view, {tab,layer,key}, macroNames, lighting) {
+    const previousScroll = keyboard.querySelector(".keyboard-scroll");
+    const scrollLeft = previousScroll?.scrollLeft ?? 0;
     keyboard.replaceChildren();
     const heading = node(doc, "div", undefined, "keyboard-heading");
     const { pictureMode, modeLabel } = lighting.keyboardState(view);
@@ -52,6 +54,7 @@ export function createKeyboard({ doc, selectLayer, selectKey, redraw }) {
     }
     scroll.append(board);
     keyboard.append(heading, scroll);
+    scroll.scrollLeft = scrollLeft;
   }
 
   return { render };

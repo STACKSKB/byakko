@@ -2,6 +2,7 @@
 // Real DOM event handlers + real WASM, with deferred local effects and fake HID.
 import * as codec from "./pkg/byakko_web.js";
 import { createDiscardDialog } from "./discard-dialog.mjs";
+import { createKeyboard } from "./keyboard.mjs";
 import { mount } from "./app.mjs";
 import { TestDevice, TestStore } from "./test-device.mjs";
 await codec.default();
@@ -89,6 +90,25 @@ function beginImport(root, pending) {
 }
 
 const tests = [
+  ["Keyboard redraw preserves horizontal position", async h => {
+    const host = document.createElement("div");
+    host.style.width = "250px";
+    h.root.append(host);
+    const keyboard = createKeyboard({doc:document, selectLayer(){}, selectKey(){}, redraw(){}});
+    const view = {descriptor:{device_name:"Test", keys:[{id:"a", label:"A", x:0, y:0, width:20, height:1, visible:true, writable:true}], layers:[{id:"base", read_only_keys:[]}]}, keymap:{draft:null}};
+    const lighting = {keyboardState:()=>({pictureMode:false})};
+    try {
+      keyboard.render(host, view, {tab:"keymap", layer:"base"}, {}, lighting);
+      const scroll = host.querySelector(".keyboard-scroll");
+      scroll.scrollLeft = 300;
+      assert(scroll.scrollLeft === 300, "Fixture must overflow horizontally");
+      for (let i = 0; i < 3; i++) {
+        keyboard.render(host, view, {tab:"keymap", layer:"base", key:"a"}, {}, lighting);
+        assert(host.querySelector(".keyboard-scroll").scrollLeft === 300, "Redraw jumped to the first keys");
+      }
+    } finally { host.remove(); }
+  }],
+
   ["appearance saves custom interface colours without device writes", async h => {
     const key = "byakko-appearance", previous = window.localStorage.getItem(key);
     try {
