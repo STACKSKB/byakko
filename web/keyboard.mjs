@@ -57,5 +57,18 @@ export function createKeyboard({ doc, selectLayer, selectKey, redraw }) {
     scroll.scrollLeft = scrollLeft;
   }
 
-  return { render };
+  // Selecting a key alone changes only two old/new selection markers. Keep the
+  // board and its controls in place instead of rebuilding them with the panel.
+  function select(keyboard, key) {
+    const previous = keyboard.querySelector(".key.selected");
+    const next = keyboard.querySelector(`.key[data-key="${CSS.escape(key)}"]`);
+    if (next === previous) return;
+    for (const [element, selected] of [[previous, false], [next, true]]) {
+      if (!element) continue;
+      element.classList.toggle("selected", selected);
+      element.setAttribute("aria-pressed", String(selected));
+    }
+  }
+
+  return { render, select };
 }

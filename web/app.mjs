@@ -36,7 +36,7 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
   const lighting = createLightingForm({doc, win, runtime, redraw: render, navigate});
   const diagnostics = createDiagnosticsForm({doc, win, runtime});
   const backups = createBackups({doc, win, storage, runtime});
-  const board = createKeyboard({doc, redraw: render,
+  const board = createKeyboard({doc, redraw: () => render({keySelectionOnly: true}),
     selectLayer: selected => { layer = selected; render(); }, selectKey: selected => { key = selected; }});
   root.replaceChildren();
   const appearance = createAppearance(doc, win);
@@ -228,7 +228,7 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
     }
     return true;
   }
-  function render() {
+  function render({keySelectionOnly = false} = {}) {
     if (disposed) return;
     const view = runtime.view, selection = {tab, layer, key};
     const active = doc.activeElement;
@@ -237,9 +237,9 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
     const pageScroll = doc.scrollingElement?.scrollTop;
     const openDetails = new Set([...panel.querySelectorAll("details[open] summary")].map(summary => summary.textContent));
     const listScroll = panel.querySelector(".slot-list")?.scrollTop ?? 0;
-    const nextKeyboard = node(doc, "div");
+    const nextKeyboard = keySelectionOnly ? null : node(doc, "div");
     const nextPanel = node(doc, "section");
-    board.render(nextKeyboard, view, selection, macros.names, lighting);
+    if (nextKeyboard) board.render(nextKeyboard, view, selection, macros.names, lighting);
     if (tab === "keymap") keymap.render(nextPanel, view, selection, macros.names);
     else if (tab === "macros") macros.render(nextPanel, view, selection);
     else if (tab === "lighting") lighting.render(nextPanel, view, selection);
@@ -256,11 +256,12 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
     const sameTarget = renderedTarget && Object.keys(target).every(field => target[field] === renderedTarget[field]);
     const sameKeyboardTarget = renderedTarget && ["tab", "layer", "generation", "connection"]
       .every(field => target[field] === renderedTarget[field]);
-    const keptKeyboard = sameKeyboardTarget && preserveActiveControl(keyboard, nextKeyboard, active);
+    const keptKeyboard = nextKeyboard && sameKeyboardTarget && preserveActiveControl(keyboard, nextKeyboard, active);
     const keptPanel = !keptKeyboard && sameTarget && preserveActiveControl(panel, nextPanel, active);
     renderConnection();
     renderSidebar(view);
-    if (!keptKeyboard) keyboard.replaceChildren(...nextKeyboard.childNodes);
+    if (!nextKeyboard) board.select(keyboard, key);
+    else if (!keptKeyboard) keyboard.replaceChildren(...nextKeyboard.childNodes);
     if (!keptPanel) panel.replaceChildren(...nextPanel.childNodes);
     renderedTarget = target;
     keyboard.querySelector(".keyboard-scroll").scrollLeft = keyboardScroll;

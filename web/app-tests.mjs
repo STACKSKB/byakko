@@ -309,9 +309,14 @@ const tests = [
     key.focus();
     await h.app.intent({type:"read", feature:"lighting"});
     assert(key.isConnected && document.activeElement === key, "Unrelated read replaced the focused key");
-    const nextKey = h.root.querySelector('button.key[aria-pressed="false"]');
+    const board = h.root.querySelector(".keyboard");
+    const earlier = board.querySelector('button.key[aria-pressed="true"]');
+    const nextKey = board.querySelector('button.key[aria-pressed="false"]');
     nextKey.focus(); nextKey.click();
     assert(nextKey.isConnected && document.activeElement === nextKey && nextKey.getAttribute("aria-pressed") === "true", "Selecting a key lost keyboard focus");
+    assert(board.isConnected && earlier.isConnected && earlier.getAttribute("aria-pressed") === "false" &&
+      !earlier.classList.contains("selected") && nextKey.classList.contains("selected"),
+      "Selecting a key should update both markers without rebuilding the board");
     const read = button(h.root, "Read");
     read.focus();
     await h.app.intent({type:"edit", feature:"macro", change:{Repeat:1}});
