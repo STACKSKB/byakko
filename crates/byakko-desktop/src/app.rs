@@ -618,7 +618,13 @@ impl App {
             }
             let request = match feature {
                 AutoFeature::Lighting => self.session.save_lighting(),
-                AutoFeature::Picture => self.session.save_picture(),
+                AutoFeature::Picture => {
+                    let request = self.session.save_picture();
+                    if request.is_ok() {
+                        self.picture.paint_submitted();
+                    }
+                    request
+                }
                 AutoFeature::Settings => self.session.save_settings(),
             };
             if request.is_err() {
@@ -780,6 +786,12 @@ impl App {
                 return Task::none();
             }
             picture::Message::RevertPreview => {
+                if let Some(before) = self.picture.failed_look_before()
+                    && let Err(reason) = self.restore_picture_draft(&before)
+                {
+                    self.notice = reason;
+                    return Task::none();
+                }
                 self.picture.revert_preview();
                 self.notice.clear();
                 return Task::none();
@@ -807,7 +819,7 @@ impl App {
                 };
                 let before = self
                     .picture
-                    .before_target()
+                    .pre_preview_draft()
                     .expect("preview target has a before-image");
                 if let Err(reason) = self.session.stage_picture_snapshot(&target) {
                     self.notice = reason;
@@ -816,12 +828,7 @@ impl App {
                 self.autosave.cancel(AutoFeature::Picture);
                 let request = self.session.save_picture();
                 if let Err(reason) = &request {
-                    let restore = self.session.stage_picture_snapshot(&before);
-                    if self.session.picture().is_some_and(|editor| editor.dirty()) {
-                        self.autosave
-                            .edited(AutoFeature::Picture, Instant::now(), &self.config);
-                    }
-                    self.notice = match restore {
+                    self.notice = match self.restore_picture_draft(&before) {
                         Ok(()) => reason.clone(),
                         Err(restore) => {
                             format!("{reason}; could not restore original paint: {restore}")
@@ -829,7 +836,7 @@ impl App {
                     };
                     return Task::none();
                 }
-                self.picture.mark_applying();
+                self.picture.look_submitted();
                 return self.submit(request);
             }
             picture::Message::Read => {
@@ -840,7 +847,7 @@ impl App {
                 self.notice = self.session.revert_picture().err().unwrap_or_default();
                 if self.notice.is_empty() {
                     self.autosave.cancel(AutoFeature::Picture);
-                    self.picture.revert_preview();
+                    self.picture.revert_edits();
                 }
                 return Task::none();
             }
@@ -859,16 +866,24 @@ impl App {
                         self.picture
                             .accepted(&key, self.session.picture().expect("accepted picture edit"));
                     }
-                    if self.picture.preview_look().is_none() {
-                        self.edited(AutoFeature::Picture, result);
-                    } else {
-                        self.notice = result.err().unwrap_or_default();
-                    }
+                    self.edited(AutoFeature::Picture, result);
                 }
                 return Task::none();
             }
         };
         self.submit(request)
+    }
+
+    fn restore_picture_draft(
+        &mut self,
+        before: &byakko_core::model::picture::Snapshot,
+    ) -> Result<(), String> {
+        self.session.stage_picture_snapshot(before)?;
+        if self.session.picture().is_some_and(|editor| editor.dirty()) {
+            self.autosave
+                .edited(AutoFeature::Picture, Instant::now(), &self.config);
+        }
+        Ok(())
     }
 
     fn update_settings(&mut self, message: settings::Message) -> Task<Message> {
@@ -1240,6 +1255,7 @@ impl App {
                 }
             }
             None => {
+                self.picture.save_failed();
                 self.notice = self
                     .session
                     .disconnect()
@@ -1337,6 +1353,7 @@ impl App {
             Err(TryRecvError::Disconnected) => {
                 self.keys.catalog.input = catalog::InputMode::Browse;
                 self.autosave.clear();
+                self.picture.save_failed();
                 self.assignment_binding = None;
                 if self.recording.pending() {
                     let _ = self.recording.finish(&mut self.session, Instant::now());
@@ -1415,7 +1432,7 @@ impl App {
         {
             self.autosave.cancel(feature);
             if feature == AutoFeature::Picture {
-                self.picture.apply_failed();
+                self.picture.save_failed();
             }
         }
         match outcome {
@@ -1438,7 +1455,7 @@ impl App {
             }
             Outcome::PictureSaved => {
                 if self.picture.applying_preview() {
-                    self.picture.apply_succeeded();
+                    self.picture.look_saved();
                     self.notice = "Look applied.".into();
                 } else {
                     if let Some(editor) = self.session.picture() {

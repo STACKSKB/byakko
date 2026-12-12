@@ -39,7 +39,14 @@ struct Preview {
     pin: Snapshot,
     corrections: BTreeMap<String, [u8; 3]>,
     replace_painted: bool,
-    applying: bool,
+    state: PreviewState,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PreviewState {
+    Local,
+    Applying,
+    Failed,
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
@@ -55,7 +62,10 @@ pub struct Form {
     brush: Option<[u8; 3]>,
     gesture: Gesture,
     mode: Mode,
-    painted: BTreeSet<String>,
+    // Track which keys were painted at each stage; the editor owns their colors.
+    saved_paint: BTreeSet<String>,
+    pending_paint: BTreeSet<String>,
+    submitted_paint: BTreeSet<String>,
     painted_by_context: BTreeMap<PictureContext, BTreeSet<String>>,
     active_context: Option<PictureContext>,
     preview: Option<Preview>,
@@ -83,13 +93,12 @@ impl Form {
         {
             self.painted_by_context.clear();
         } else if let Some(old) = self.active_context.take() {
-            self.painted_by_context.insert(old, self.painted.clone());
+            self.painted_by_context
+                .insert(old, std::mem::take(&mut self.saved_paint));
         }
-        self.painted = self
-            .painted_by_context
-            .get(&next)
-            .cloned()
-            .unwrap_or_default();
+        self.saved_paint = self.painted_by_context.remove(&next).unwrap_or_default();
+        self.pending_paint.clear();
+        self.submitted_paint.clear();
         self.active_context = Some(next);
         self.brush = None;
         self.gesture = Gesture::Idle;
@@ -100,7 +109,14 @@ impl Form {
         self.mode
     }
     pub fn painted_count(&self) -> usize {
-        self.painted.len()
+        self.painted_keys().count()
+    }
+    fn painted_keys(&self) -> impl Iterator<Item = &String> {
+        self.saved_paint.union(&self.pending_paint).chain(
+            self.submitted_paint.iter().filter(|key| {
+                !self.saved_paint.contains(*key) && !self.pending_paint.contains(*key)
+            }),
+        )
     }
     pub fn preview_look(&self) -> Option<Look> {
         self.preview.as_ref().map(|p| p.look)
@@ -109,7 +125,9 @@ impl Form {
         self.preview.as_ref().is_some_and(|p| p.replace_painted)
     }
     pub fn applying_preview(&self) -> bool {
-        self.preview.as_ref().is_some_and(|p| p.applying)
+        self.preview
+            .as_ref()
+            .is_some_and(|p| p.state == PreviewState::Applying)
     }
     pub fn dragging(&self) -> bool {
         self.gesture == Gesture::Dragging
@@ -162,8 +180,8 @@ impl Form {
             return None;
         }
         if !preview.replace_painted {
-            for key in &self.painted {
-                if let Some(color) = editor.draft().and_then(|draft| draft.get(key)) {
+            for key in self.painted_keys() {
+                if let Some(color) = preview.before.get(key) {
                     colors.insert(key.clone(), *color);
                 }
             }
@@ -195,7 +213,7 @@ impl Form {
             if !Self::pin_matches(preview, editor) {
                 return Err("Read colors before changing the preview".into());
             }
-            if preview.applying {
+            if preview.state == PreviewState::Applying {
                 return Err("Wait for the look to finish applying".into());
             }
             preview.look = look;
@@ -208,7 +226,7 @@ impl Form {
                 pin: baseline.clone(),
                 corrections: BTreeMap::new(),
                 replace_painted: false,
-                applying: false,
+                state: PreviewState::Local,
             });
         }
         Ok(())
@@ -216,26 +234,22 @@ impl Form {
 
     pub fn set_replace_painted(&mut self, replace: bool) {
         if let Some(preview) = &mut self.preview
-            && !preview.applying
+            && preview.state != PreviewState::Applying
         {
             preview.replace_painted = replace;
         }
     }
 
-    /// Revert is preview-only: ordinary pending/accepted paints remain in core.
+    /// Clearing a local preview leaves ordinary paints in core.
     pub fn revert_preview(&mut self) {
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|preview| !preview.applying)
-        {
+        if !self.applying_preview() {
             self.preview = None;
         }
     }
 
     pub fn target(&self, editor: &Editor<PictureRules>) -> Result<Snapshot, String> {
         let preview = self.preview.as_ref().ok_or("Choose a look first")?;
-        if preview.applying {
+        if preview.state == PreviewState::Applying {
             return Err("A look is already applying".into());
         }
         if editor.submitted().is_some() {
@@ -249,37 +263,63 @@ impl Form {
         Ok(target)
     }
 
-    pub fn before_target(&self) -> Option<Snapshot> {
+    pub fn pre_preview_draft(&self) -> Option<Snapshot> {
         let preview = self.preview.as_ref()?;
         let mut target = preview.pin.clone();
         target.content = Content::Editable(preview.before.clone());
         Some(target)
     }
 
-    pub fn mark_applying(&mut self) {
+    /// A failed Look write leaves its target staged until the user retries or discards it.
+    pub fn failed_look_before(&self) -> Option<Snapshot> {
+        let preview = self.preview.as_ref()?;
+        if preview.state != PreviewState::Failed {
+            return None;
+        }
+        self.pre_preview_draft()
+    }
+
+    pub fn look_submitted(&mut self) {
         if let Some(preview) = &mut self.preview {
-            preview.applying = true;
+            preview.state = PreviewState::Applying;
+        }
+        self.paint_submitted();
+    }
+
+    pub fn paint_submitted(&mut self) {
+        self.submitted_paint = std::mem::take(&mut self.pending_paint);
+    }
+
+    pub fn revert_edits(&mut self) {
+        self.pending_paint.clear();
+        self.preview = None;
+    }
+
+    pub fn save_failed(&mut self) {
+        self.pending_paint.append(&mut self.submitted_paint);
+        if let Some(preview) = &mut self.preview
+            && preview.state == PreviewState::Applying
+        {
+            preview.state = PreviewState::Failed;
         }
     }
 
-    pub fn apply_failed(&mut self) {
-        if let Some(preview) = &mut self.preview {
-            preview.applying = false;
-        }
-    }
-
-    pub fn apply_succeeded(&mut self) {
+    pub fn look_saved(&mut self) {
         if let Some(preview) = self.preview.take() {
             if preview.replace_painted {
-                self.painted.clear();
+                self.saved_paint.clear();
+                self.submitted_paint.clear();
+            } else {
+                self.saved_paint.append(&mut self.submitted_paint);
             }
-            self.painted.extend(preview.corrections.keys().cloned());
+            self.saved_paint.extend(preview.corrections.into_keys());
         }
     }
 
     /// A pending ordinary paint may finish while the local preview is open.
     /// Re-pin only if its accepted colors equal the pre-preview draft.
     pub fn ordinary_paint_saved(&mut self, editor: &Editor<PictureRules>) {
+        self.saved_paint.append(&mut self.submitted_paint);
         let Some(preview) = &mut self.preview else {
             return;
         };
@@ -297,15 +337,9 @@ impl Form {
 
     /// Brush choice follows accepted paint edits, never a rejected intent.
     pub fn accepted(&mut self, key: &str, editor: &Editor<PictureRules>) {
-        if self.preview.is_some() {
-            if let Some(color) = editor.draft().and_then(|colors| colors.get(key))
-                && let Some(preview) = &mut self.preview
-            {
-                preview.corrections.insert(key.to_owned(), *color);
-            }
-        } else if let Some(color) = editor.draft().and_then(|colors| colors.get(key)) {
+        if let Some(color) = editor.draft().and_then(|colors| colors.get(key)) {
             self.brush = Some(*color);
-            self.painted.insert(key.to_owned());
+            self.pending_paint.insert(key.to_owned());
         }
     }
 
@@ -325,7 +359,7 @@ impl Form {
                 self.selected = Some(key.clone());
                 let color = self.brush.or_else(|| editor.draft()?.get(&key).copied())?;
                 if let Some(preview) = &mut self.preview {
-                    if !preview.applying {
+                    if preview.state != PreviewState::Applying {
                         preview.corrections.insert(key, color);
                     }
                     return None;
@@ -459,6 +493,7 @@ mod tests {
         form.start_preview(Look::Rainbow, &editor).unwrap();
         let expected_paint = editor.draft().unwrap().clone();
         let (_, submitted) = editor.request_apply().unwrap();
+        form.paint_submitted();
         assert_eq!(submitted, expected_paint);
         let mut accepted = editor.baseline().unwrap().clone();
         accepted.revision = vec![2];
@@ -488,11 +523,13 @@ mod tests {
         editor.edit(paint).unwrap();
         form.accepted(&editor.capabilities().keys[0], &editor);
         let (_, submitted) = editor.request_apply().unwrap();
+        form.paint_submitted();
         let mut saved = editor.baseline().unwrap().clone();
         saved.revision = vec![2];
         saved.evidence = Evidence::TransportAccepted;
         saved.content = Content::Editable(submitted);
         editor.accept_apply(Ok(saved.clone()));
+        form.ordinary_paint_saved(&editor);
         form.observed_picture(&editor, 11);
         assert_eq!(form.painted_count(), 1);
         editor.accept_read(Ok(Snapshot {
