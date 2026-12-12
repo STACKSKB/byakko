@@ -4,6 +4,13 @@ use super::focus_button;
 use iced::widget::{button, column, container, scrollable, text};
 use iced::{Background, Color, Element, Fill, Length, Theme};
 
+/// Keep floating menus and dialogs distinct from the workspace in monochrome palettes.
+pub fn floating_surface(theme: &Theme) -> container::Style {
+    let mut panel = container::bordered_box(theme);
+    panel.border.color = theme.palette().text.scale_alpha(0.45);
+    panel
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Spacing {
     pub xs: u32,
@@ -78,14 +85,14 @@ pub struct UiStyle {
 
 impl UiStyle {
     pub const DEFAULT: Self = Self {
-        initial_window: (1360.0, 800.0),
-        theme: Theme::Dark,
+        initial_window: (1440.0, 900.0),
+        theme: Theme::Light,
         spacing: Spacing {
             xs: 4,
             s: 8,
             m: 12,
             l: 20,
-            page_padding: 20,
+            page_padding: 0,
             panel_padding: 16,
             control_padding: 8,
         },
@@ -94,7 +101,7 @@ impl UiStyle {
             section_title: 16,
             page_title: 22,
         },
-        key_sidebar_breakpoint: 1240.0,
+        key_sidebar_breakpoint: 850.0,
         key_sidebar_width: 440.0,
         workspace_width: 1280.0,
         action_group_width: 130,

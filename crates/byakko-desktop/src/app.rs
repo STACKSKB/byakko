@@ -51,7 +51,11 @@ struct App {
     config: Config,
     page: Page,
     link: Link,
+    transport_switch: Option<String>,
+    #[cfg(target_os = "linux")]
+    keyboard_access: crate::form::application::KeyboardAccess,
     closing: Closing,
+    menu_open: bool,
     notice: String,
     style: UiStyle,
 }
@@ -60,7 +64,10 @@ pub fn run(
     session: Session,
     config: Config,
     discovery: Discovery,
-    attach: impl Fn(Option<&str>) -> Result<(String, byakko_devices::Executor), String> + 'static,
+    attach: impl Fn(Option<&str>) -> Result<(String, byakko_devices::Executor), String>
+    + Send
+    + Sync
+    + 'static,
 ) -> iced::Result {
     let mut app = App::new(session, Box::new(attach));
     app.link.monitor(discovery);
@@ -123,7 +130,11 @@ impl App {
             page: Page::Keys,
             session,
             link: Link::new(attach),
+            transport_switch: None,
+            #[cfg(target_os = "linux")]
+            keyboard_access: Default::default(),
             closing: Closing::Open,
+            menu_open: false,
             notice: String::new(),
             style: UiStyle::DEFAULT,
         }
@@ -139,6 +150,31 @@ impl App {
     }
 
     fn reduce(&mut self, message: Message) -> Task<Message> {
+        #[cfg(target_os = "linux")]
+        if let Message::KeyboardAccessFinished(result) = message {
+            let retry = result.is_ok()
+                && self.can_choose_transport()
+                && self.transport_switch.is_none()
+                && !self.has_unsaved_changes()
+                && !self.autosave.pending()
+                && (self.session.keymap().baseline().is_none() || self.observation.unavailable)
+                && (self.link.selected().is_some()
+                    || matches!(self.link.presence(), crate::Availability::Ready(_)));
+            self.keyboard_access = crate::form::application::KeyboardAccess::Finished(
+                result.unwrap_or_else(|error| format!("Keyboard access setup: {error}")),
+            );
+            if retry {
+                return self.reduce(Message::Read);
+            }
+            return Task::none();
+        }
+        if matches!(message, Message::DismissMenu | Message::Close) {
+            self.menu_open = false;
+            #[cfg(target_os = "linux")]
+            if self.keyboard_access == crate::form::application::KeyboardAccess::ConfirmReceiver {
+                self.keyboard_access = crate::form::application::KeyboardAccess::Idle;
+            }
+        }
         if let Message::AppearanceSaved(result) = message {
             let failed = result.is_err();
             self.appearance.accept(result);
@@ -153,6 +189,7 @@ impl App {
         }
         if let Message::Appearance(message) = message {
             if self.closing != Closing::Open
+                || self.transport_switch.is_some()
                 || self.session.recording()
                 || self.recording.pending()
                 || self.host.busy()
@@ -161,6 +198,7 @@ impl App {
                 return Task::none();
             }
             if matches!(message, appearance::Message::Open) {
+                self.menu_open = false;
                 self.tester.pause();
                 self.keys.catalog.input = catalog::InputMode::Browse;
             }
@@ -210,7 +248,7 @@ impl App {
                 Err(reason) => {
                     self.observation.unavailable = true;
                     self.notice = format!(
-                        "Live keyboard updates stopped: {reason}. Use Read / reconnect to refresh."
+                        "Live updates unavailable: {reason}. Use Read / reconnect for a manual refresh."
                     );
                 }
             }
@@ -224,6 +262,17 @@ impl App {
                     | Message::Discard
                     | Message::KeepEditing
                     | Message::FileComplete(_)
+            )
+        {
+            return Task::none();
+        }
+        if self.transport_switch.is_some()
+            && !matches!(
+                message,
+                Message::Poll(_)
+                    | Message::Close
+                    | Message::ConfirmTransportSwitch
+                    | Message::CancelTransportSwitch
             )
         {
             return Task::none();
@@ -262,7 +311,57 @@ impl App {
             return Task::none();
         }
         match message {
+            Message::ToggleMenu => {
+                self.menu_open = !self.menu_open;
+                self.tester.pause();
+                self.keys.catalog.input = catalog::InputMode::Browse;
+            }
+            Message::DismissMenu => {}
             Message::Appearance(_) | Message::AppearanceSaved(_) => unreachable!(),
+            #[cfg(target_os = "linux")]
+            Message::ReviewReceiverAccess => {
+                use crate::form::application::KeyboardAccess;
+                if self.config.data_directory.is_some()
+                    && self.keyboard_access != KeyboardAccess::Pending
+                {
+                    self.keyboard_access = KeyboardAccess::ConfirmReceiver;
+                }
+                return Task::none();
+            }
+            #[cfg(target_os = "linux")]
+            Message::CancelReceiverAccess => {
+                use crate::form::application::KeyboardAccess;
+                if self.keyboard_access == KeyboardAccess::ConfirmReceiver {
+                    self.keyboard_access = KeyboardAccess::Idle;
+                }
+                return Task::none();
+            }
+            #[cfg(target_os = "linux")]
+            Message::EnableKeyboardAccess | Message::AllowReceiverAccess => {
+                use crate::form::application::KeyboardAccess;
+                let events = matches!(message, Message::AllowReceiverAccess);
+                if (events && self.keyboard_access != KeyboardAccess::ConfirmReceiver)
+                    || self.config.data_directory.is_none()
+                    || self.keyboard_access == KeyboardAccess::Pending
+                {
+                    return Task::none();
+                }
+                self.keyboard_access = KeyboardAccess::Pending;
+                let (sender, receiver) = iced::futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let _ = sender.send(crate::linux_permissions::enable(events));
+                });
+                return Task::perform(
+                    async move {
+                        receiver
+                            .await
+                            .unwrap_or_else(|_| Err("The setup worker stopped.".into()))
+                    },
+                    Message::KeyboardAccessFinished,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            Message::KeyboardAccessFinished(_) => unreachable!(),
             Message::Host(message) => return self.update_host(message),
             Message::Files(message) => return self.update_files(message),
             Message::FileComplete(completion) => return self.complete_file(completion),
@@ -342,6 +441,25 @@ impl App {
                     }
                     Err(reason) => self.notice = reason,
                 },
+                Ok(Some(keymap::Intent::Preset(choice))) => {
+                    let preset = match choice {
+                        keymap::PresetChoice::Colemak => {
+                            byakko_core::editor::keymap_presets::TypingPreset::Colemak
+                        }
+                        keymap::PresetChoice::Dvorak => {
+                            byakko_core::editor::keymap_presets::TypingPreset::Dvorak
+                        }
+                    };
+                    let layer = self.keys.layer.clone();
+                    self.notice = self
+                        .session
+                        .stage_typing_preset(&layer, preset)
+                        .err()
+                        .unwrap_or_default();
+                    if self.notice.is_empty() {
+                        self.keys.sync_shortcut(self.session.keymap());
+                    }
+                }
                 Ok(Some(keymap::Intent::Scroll(scroll))) => {
                     let task = match scroll {
                         catalog::Scroll::Top => crate::widget::catalog::top(),
@@ -355,7 +473,7 @@ impl App {
                 Ok(None) => {}
                 Err(reason) => self.notice = reason,
             },
-            Message::Read if !self.session.busy() => {
+            Message::Read if !self.session.busy() && !self.link.attaching() => {
                 self.keys.catalog.input = catalog::InputMode::Browse;
                 self.autosave.clear();
                 self.assignment_binding = None;
@@ -366,8 +484,7 @@ impl App {
                 return match request {
                     Ok(Some(command)) => self.submit(Ok(command)),
                     Ok(None) => {
-                        self.notice =
-                            "Finishing the previous keyboard operation before reconnecting…".into();
+                        self.notice = "Connecting to the keyboard…".into();
                         Task::none()
                     }
                     Err(reason) => self.submit(Err(reason)),
@@ -383,12 +500,26 @@ impl App {
             }
             Message::Poll(_) => return self.poll(),
             Message::Scan => return self.scan(),
+            Message::RefreshTransports if self.can_choose_transport() => {
+                self.menu_open = false;
+                self.link.request_scan();
+                return self.scan();
+            }
+            Message::ChooseTransport(id) => return self.choose_transport(id),
+            Message::ConfirmTransportSwitch => {
+                if let Some(id) = self.transport_switch.take()
+                    && self.can_choose_transport()
+                {
+                    return self.switch_transport(&id);
+                }
+            }
+            Message::CancelTransportSwitch => self.transport_switch = None,
             Message::ObserveDevice(at) => return self.observe_device(at),
             Message::DeviceEvent(_) => unreachable!("device events handled before activity guards"),
             Message::Close => return self.close(),
             Message::Discard if self.closing == Closing::ConfirmDiscard => return iced::exit(),
             Message::KeepEditing => self.closing = Closing::Open,
-            Message::Read | Message::Discard => {}
+            Message::Read | Message::Discard | Message::RefreshTransports => {}
         }
         Task::none()
     }
@@ -465,6 +596,7 @@ impl App {
             || self.session.recording()
             || self.recording.pending()
             || self.closing == Closing::ConfirmDiscard
+            || self.transport_switch.is_some()
         {
             return Task::none();
         }
@@ -634,6 +766,72 @@ impl App {
 
     fn update_picture(&mut self, message: picture::Message) -> Task<Message> {
         let request = match message {
+            picture::Message::Preview(look) => {
+                let result = self
+                    .session
+                    .picture()
+                    .ok_or("Colors are unavailable".to_owned())
+                    .and_then(|editor| self.picture.start_preview(look, editor));
+                self.notice = result.err().unwrap_or_default();
+                return Task::none();
+            }
+            picture::Message::ReplacePainted(replace) => {
+                self.picture.set_replace_painted(replace);
+                return Task::none();
+            }
+            picture::Message::RevertPreview => {
+                self.picture.revert_preview();
+                self.notice.clear();
+                return Task::none();
+            }
+            picture::Message::ApplyPreview => {
+                if !matches!(self.session.connection(), Connection::Connected { .. }) {
+                    self.notice = "Connect before applying a look".into();
+                    return Task::none();
+                }
+                if self.session.busy() {
+                    self.notice = "Wait for the current device operation".into();
+                    return Task::none();
+                }
+                let target = self
+                    .session
+                    .picture()
+                    .ok_or("Colors are unavailable".to_owned())
+                    .and_then(|editor| self.picture.target(editor));
+                let target = match target {
+                    Ok(target) => target,
+                    Err(reason) => {
+                        self.notice = reason;
+                        return Task::none();
+                    }
+                };
+                let before = self
+                    .picture
+                    .before_target()
+                    .expect("preview target has a before-image");
+                if let Err(reason) = self.session.stage_picture_snapshot(&target) {
+                    self.notice = reason;
+                    return Task::none();
+                }
+                self.autosave.cancel(AutoFeature::Picture);
+                let request = self.session.save_picture();
+                if let Err(reason) = &request {
+                    let restore = self.session.stage_picture_snapshot(&before);
+                    if self.session.picture().is_some_and(|editor| editor.dirty()) {
+                        self.autosave
+                            .edited(AutoFeature::Picture, Instant::now(), &self.config);
+                    }
+                    self.notice = match restore {
+                        Ok(()) => reason.clone(),
+                        Err(restore) => {
+                            format!("{reason}; could not restore original paint: {restore}")
+                        }
+                    };
+                    return Task::none();
+                }
+                self.picture.mark_applying();
+                return self.submit(request);
+            }
             picture::Message::Read => {
                 self.autosave.cancel(AutoFeature::Picture);
                 self.session.read_picture()
@@ -642,6 +840,7 @@ impl App {
                 self.notice = self.session.revert_picture().err().unwrap_or_default();
                 if self.notice.is_empty() {
                     self.autosave.cancel(AutoFeature::Picture);
+                    self.picture.revert_preview();
                 }
                 return Task::none();
             }
@@ -660,7 +859,11 @@ impl App {
                         self.picture
                             .accepted(&key, self.session.picture().expect("accepted picture edit"));
                     }
-                    self.edited(AutoFeature::Picture, result);
+                    if self.picture.preview_look().is_none() {
+                        self.edited(AutoFeature::Picture, result);
+                    } else {
+                        self.notice = result.err().unwrap_or_default();
+                    }
                 }
                 return Task::none();
             }
@@ -783,21 +986,55 @@ impl App {
     fn update_macro(&mut self, message: macros::Message) -> Task<Message> {
         use macros::Message;
         let request = match message {
+            Message::Back => {
+                if self.session.recording() || self.recording.pending() {
+                    self.notice = "Stop recording before leaving this macro.".into();
+                } else {
+                    self.macros.open(macros::Screen::Library);
+                }
+                return Task::none();
+            }
             Message::Select(slot)
                 if self.session.macros().is_some_and(|editor| {
                     editor.slot() == slot && editor.status() == &Status::Ready
                 }) =>
             {
+                self.macros.open(macros::Screen::Edit);
                 return Task::none();
             }
-            Message::Select(slot) => self.session.select_macro(&slot).and_then(|()| {
-                self.new_macro = None;
-                self.session.read_macro()
-            }),
+            Message::Select(slot) => {
+                let request = self.session.select_macro(&slot).and_then(|()| {
+                    self.new_macro = None;
+                    self.session.read_macro()
+                });
+                if request.is_ok() {
+                    self.macros.open(macros::Screen::Edit);
+                }
+                request
+            }
+            Message::AssignExisting(slot)
+                if self.session.macros().is_some_and(|editor| {
+                    editor.slot() == slot && editor.status() == &Status::Ready
+                }) =>
+            {
+                self.macros.open(macros::Screen::Assign);
+                return Task::none();
+            }
+            Message::AssignExisting(slot) => {
+                let request = self.session.select_macro(&slot).and_then(|()| {
+                    self.new_macro = None;
+                    self.session.read_macro()
+                });
+                if request.is_ok() {
+                    self.macros.open(macros::Screen::Assign);
+                }
+                request
+            }
             Message::Add => self.session.macro_candidate().and_then(|slot| {
                 self.session.select_macro(&slot)?;
                 let command = self.session.read_macro()?;
                 self.new_macro = Some(slot);
+                self.macros.open(macros::Screen::Edit);
                 Ok(command)
             }),
             Message::Read => self.session.read_macro(),
@@ -806,6 +1043,16 @@ impl App {
                 .session
                 .macros()
                 .ok_or_else(|| "Macros are not available".to_owned())
+                .and_then(|editor| {
+                    if editor
+                        .draft()
+                        .is_some_and(|program| !program.events.is_empty())
+                    {
+                        Ok(editor)
+                    } else {
+                        Err("Add or record an event before saving.".into())
+                    }
+                })
                 .and_then(|editor| self.macros.validate_repeat(editor))
                 .and_then(|()| self.session.save_macro()),
             Message::Assign(binding) => match self.keys.target() {
@@ -830,6 +1077,15 @@ impl App {
                     Ok(()) => {
                         self.macros
                             .sync(self.session.macros().and_then(|editor| editor.draft()));
+                        if self.session.macros().is_some_and(|editor| {
+                            editor.baseline().is_some_and(|snapshot| {
+                                matches!(&snapshot.content,
+                                    byakko_core::model::macros::Content::Editable(program)
+                                        if program.events.is_empty())
+                            })
+                        }) {
+                            self.macros.open(macros::Screen::Library);
+                        }
                         self.notice.clear();
                     }
                     Err(reason) => self.notice = reason,
@@ -840,6 +1096,7 @@ impl App {
                 if self.session.blocks_editing() {
                     return Task::none();
                 }
+                let reveal_composer = matches!(message, Message::Event(_) | Message::NewEvent);
                 let edit = self
                     .session
                     .macros()
@@ -853,7 +1110,15 @@ impl App {
                         }
                         self.notice = result.err().unwrap_or_default();
                     }
-                    Ok(None) => self.notice.clear(),
+                    Ok(None) => {
+                        self.notice.clear();
+                        if reveal_composer {
+                            return iced::widget::operation::scroll_to(
+                                "macro-timeline",
+                                iced::widget::operation::AbsoluteOffset { x: 0.0, y: 0.0 },
+                            );
+                        }
+                    }
                     Err(reason) => self.notice = reason,
                 }
                 return Task::none();
@@ -870,6 +1135,7 @@ impl App {
         {
             return Task::none();
         }
+        let attaching = self.link.attaching();
         let connection = self.session.connection().clone();
         let request = self.link.scan(&mut self.session);
         if &connection != self.session.connection() {
@@ -880,11 +1146,75 @@ impl App {
         }
         match request {
             Ok(Some(command)) => self.submit(Ok(command)),
-            Ok(None) => Task::none(),
+            Ok(None) => {
+                if !attaching && self.link.attaching() {
+                    self.notice = "Connecting to the keyboard…".into();
+                }
+                Task::none()
+            }
             Err(reason) => {
                 self.notice = reason;
                 Task::none()
             }
+        }
+    }
+
+    fn can_choose_transport(&self) -> bool {
+        self.closing == Closing::Open
+            && !self.appearance.open
+            && !self.session.busy()
+            && !self.session.catalog_scanning()
+            && !self.session.recording()
+            && !self.recording.pending()
+            && !self.files.busy()
+            && !self.host.busy()
+            && self.session.host().is_idle()
+            && !self.link.settling()
+    }
+
+    fn choose_transport(&mut self, id: String) -> Task<Message> {
+        if !self.can_choose_transport()
+            || self.link.scan_requested()
+            || self.link.selected() == Some(id.as_str())
+            || !self.link.presence().contains(&id)
+        {
+            return Task::none();
+        }
+        self.tester.pause();
+        self.keys.catalog.input = catalog::InputMode::Browse;
+        if self.has_unsaved_changes()
+            || self.autosave.pending()
+            || self.macros.composer != macros::Composer::Closed
+            || self.picture.preview_look().is_some()
+        {
+            self.transport_switch = Some(id);
+            return Task::none();
+        }
+        self.switch_transport(&id)
+    }
+
+    fn switch_transport(&mut self, id: &str) -> Task<Message> {
+        let previous = self.link.selected().map(str::to_owned);
+        let request = self.link.choose(&mut self.session, id);
+        if self.link.selected() != previous.as_deref() {
+            self.keys = keymap::Form::new(self.session.descriptor());
+            self.macros = macros::Form::default();
+            self.lighting = lighting::Form::default();
+            self.picture = picture::Form::default();
+            self.host_form = host::Form::default();
+            self.files.form.bindings.clear();
+            self.assignment_binding = None;
+            self.new_macro = None;
+            self.observation = Observation::default();
+            self.autosave.clear();
+        }
+        match request {
+            Ok(Some(command)) => self.submit(Ok(command)),
+            Ok(None) => {
+                self.notice = "Switching connections…".into();
+                Task::none()
+            }
+            Err(reason) => self.submit(Err(reason)),
         }
     }
 
@@ -929,6 +1259,7 @@ impl App {
 
     fn can_observe(&self) -> bool {
         self.closing == Closing::Open
+            && self.transport_switch.is_none()
             && !self.recording.pending()
             && !self.host.busy()
             && !self.files.busy()
@@ -981,7 +1312,9 @@ impl App {
             }
             Err(reason) => {
                 self.notice = reason;
-                self.closing = Closing::Open;
+                if self.closing == Closing::Waiting {
+                    return self.close();
+                }
                 return Task::none();
             }
             Ok(None) => {}
@@ -1019,11 +1352,6 @@ impl App {
     }
 
     fn complete(&mut self, completion: Completion) -> Task<Message> {
-        let picture_context_before = self
-            .session
-            .picture()
-            .and_then(|editor| editor.baseline())
-            .map(|snapshot| snapshot.context_revision.clone());
         // Compare only around an explicit read; the editor remains the program owner.
         let macro_before = match &completion.payload {
             CompletionPayload::Macro {
@@ -1045,14 +1373,10 @@ impl App {
         let observing = self.observation.matches(&completion);
         let outcome = self.session.accept(completion);
         if outcome == Outcome::PictureLoaded
-            && picture_context_before.as_deref()
-                != self
-                    .session
-                    .picture()
-                    .and_then(|editor| editor.baseline())
-                    .map(|snapshot| snapshot.context_revision.as_slice())
+            && let Connection::Connected { generation } = self.session.connection()
+            && let Some(editor) = self.session.picture()
         {
-            self.picture.layer_loaded();
+            self.picture.observed_picture(editor, *generation);
         }
         if observing && !matches!(outcome, Outcome::Ignored) {
             match &outcome {
@@ -1090,6 +1414,9 @@ impl App {
             && let Some(feature) = feature
         {
             self.autosave.cancel(feature);
+            if feature == AutoFeature::Picture {
+                self.picture.apply_failed();
+            }
         }
         match outcome {
             Outcome::Ignored => return Task::none(),
@@ -1109,7 +1436,17 @@ impl App {
                 }
                 self.notice = "Key colors loaded.".into();
             }
-            Outcome::PictureSaved => self.notice = "Key colors applied.".into(),
+            Outcome::PictureSaved => {
+                if self.picture.applying_preview() {
+                    self.picture.apply_succeeded();
+                    self.notice = "Look applied.".into();
+                } else {
+                    if let Some(editor) = self.session.picture() {
+                        self.picture.ordinary_paint_saved(editor);
+                    }
+                    self.notice = "Key colors applied.".into();
+                }
+            }
             Outcome::SettingsLoaded => self.notice = "Settings loaded.".into(),
             Outcome::SettingsSaved => self.notice = "Setting saved and read back.".into(),
             Outcome::ArchiveCaptured => self.notice = "Diagnostic archive captured.".into(),
@@ -1149,6 +1486,7 @@ impl App {
                 return Task::none();
             }
             Outcome::AssignmentSucceeded { macro_saved } => {
+                self.macros.open(macros::Screen::Library);
                 if let Some((slot, binding)) = self.assignment_binding.take() {
                     self.files.form.bindings.insert(slot, binding);
                 }
@@ -1249,6 +1587,7 @@ impl App {
     }
 
     fn close(&mut self) -> Task<Message> {
+        self.transport_switch = None;
         self.tester.pause();
         if self.appearance.submitted.is_some() {
             self.closing = Closing::Waiting;
@@ -1287,12 +1626,7 @@ impl App {
         } else if self.autosave.pending() {
             self.closing = Closing::Waiting;
             return self.flush_saves(Instant::now(), true);
-        } else if self.session.keymap().dirty()
-            || self.session.macros().is_some_and(|editor| editor.dirty())
-            || self.session.lighting().is_some_and(|editor| editor.dirty())
-            || self.session.picture().is_some_and(|editor| editor.dirty())
-            || self.session.settings().is_some_and(|editor| editor.dirty())
-        {
+        } else if self.has_unsaved_changes() {
             self.closing = Closing::ConfirmDiscard;
         } else {
             return iced::exit();
@@ -1300,11 +1634,30 @@ impl App {
         Task::none()
     }
 
+    fn has_unsaved_changes(&self) -> bool {
+        self.session.keymap().dirty()
+            || self.session.macros().is_some_and(|editor| editor.dirty())
+            || self.session.lighting().is_some_and(|editor| editor.dirty())
+            || self.session.picture().is_some_and(|editor| editor.dirty())
+            || self.session.settings().is_some_and(|editor| editor.dirty())
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let close = window::close_requests().map(|_| Message::Close);
         let mut subscriptions = vec![close];
         if self.closing == Closing::ConfirmDiscard {
             subscriptions.push(iced::keyboard::listen().filter_map(modal_escape));
+        } else if self.transport_switch.is_some() {
+            subscriptions.push(
+                iced::keyboard::listen().filter_map(|event| {
+                    modal_escape(event).map(|_| Message::CancelTransportSwitch)
+                }),
+            );
+        } else if self.menu_open {
+            subscriptions.push(
+                iced::keyboard::listen()
+                    .filter_map(|event| modal_escape(event).map(|_| Message::DismissMenu)),
+            );
         } else if self.appearance.open && self.appearance.submitted.is_none() {
             subscriptions.push(iced::keyboard::listen().filter_map(appearance_escape));
         }
@@ -1350,17 +1703,19 @@ impl App {
                 || self.link.settling()
                 || self.session.busy()
                 || self.session.catalog_scanning()
-                || self.autosave.pending())
+                || (self.autosave.pending() && self.transport_switch.is_none()))
         {
             subscriptions.push(iced::time::every(Duration::from_millis(25)).map(Message::Poll));
         }
         if self.closing == Closing::Open
+            && self.transport_switch.is_none()
             && self.link.monitoring()
-            && (self
-                .link
-                .executor()
-                .and_then(byakko_devices::Executor::notifications)
-                .is_none()
+            && (self.link.scan_requested()
+                || self
+                    .link
+                    .executor()
+                    .and_then(byakko_devices::Executor::notifications)
+                    .is_none()
                 || self.observation.unavailable)
             && !self.session.recording()
             && !self.recording.pending()
@@ -1370,7 +1725,7 @@ impl App {
             && !self.autosave.pending()
             && !self.host.busy()
         {
-            let cadence = if self.link.awaiting_discovery() {
+            let cadence = if self.link.awaiting_discovery() || self.link.scan_requested() {
                 Duration::from_millis(100)
             } else {
                 Duration::from_secs(2)
@@ -1399,7 +1754,20 @@ impl App {
             view::application::view(view::application::View {
                 session: &self.session,
                 appearance: &self.appearance,
+                menu_open: self.menu_open,
                 presence: self.link.presence(),
+                selected_transport: self.link.selected(),
+                monitor_transports: self.link.monitoring(),
+                transport_scan_pending: self.link.scan_requested(),
+                transport_opening: self.link.attaching(),
+                #[cfg(target_os = "linux")]
+                keyboard_access: self
+                    .config
+                    .data_directory
+                    .as_ref()
+                    .map(|_| &self.keyboard_access),
+                can_choose_transport: self.can_choose_transport(),
+                confirm_transport_switch: self.transport_switch.is_some(),
                 keys: &self.keys,
                 macros: &self.macros,
                 lighting: &self.lighting,
@@ -1415,7 +1783,7 @@ impl App {
                 page: self.page,
                 closing: self.closing,
                 notice: &self.notice,
-                live_updates_unavailable: self.observation.unavailable,
+                has_unsaved_changes: self.has_unsaved_changes(),
                 style: &self.style,
             }),
             !self.session.recording() && !self.recording.pending(),

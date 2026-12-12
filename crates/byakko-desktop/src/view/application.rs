@@ -1,7 +1,7 @@
 //! The persistent keyboard workspace composes the approved feature layouts.
 use crate::widget::focus_button::button;
 use crate::{
-    controller::discovery::Availability,
+    controller::discovery::{Availability, Endpoint},
     form::{
         appearance,
         application::{Closing, Message, Page},
@@ -18,15 +18,36 @@ use byakko_core::{
     session::{Connection, Session},
 };
 use iced::{
-    Element, Fill,
-    widget::{column, container, responsive, row, space, text},
+    Color, Element, Fill, Length,
+    widget::{column, container, responsive, row, scrollable, space, text},
 };
+
+#[derive(Clone, PartialEq)]
+struct KeyOption {
+    id: String,
+    label: String,
+}
+
+impl std::fmt::Display for KeyOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct View<'a> {
     pub session: &'a Session,
     pub appearance: &'a appearance::Form,
+    pub menu_open: bool,
     pub presence: &'a Availability,
+    pub selected_transport: Option<&'a str>,
+    pub monitor_transports: bool,
+    pub transport_scan_pending: bool,
+    pub transport_opening: bool,
+    #[cfg(target_os = "linux")]
+    pub keyboard_access: Option<&'a crate::form::application::KeyboardAccess>,
+    pub can_choose_transport: bool,
+    pub confirm_transport_switch: bool,
     pub keys: &'a keymap::Form,
     pub macros: &'a macros::Form,
     pub lighting: &'a lighting::Form,
@@ -42,7 +63,7 @@ pub struct View<'a> {
     pub page: Page,
     pub closing: Closing,
     pub notice: &'a str,
-    pub live_updates_unavailable: bool,
+    pub has_unsaved_changes: bool,
     pub style: &'a UiStyle,
 }
 impl View<'_> {
@@ -65,8 +86,146 @@ impl View<'_> {
 }
 
 pub fn view<'a>(input: View<'a>) -> Element<'a, Message> {
-    let idle = input.idle();
-    let mut navigation = row![].spacing(input.style.spacing.s);
+    let base: Element<'a, Message> = responsive(move |size| {
+        let wide = size.width >= input.style.key_sidebar_breakpoint;
+        let brand = text("Byakko").size(22);
+        let navigation = scrollable(navigation(input))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            ))
+            .width(Fill);
+        let awaiting_choice = input.selected_transport.is_none()
+            && matches!(input.presence, Availability::Choices { .. });
+        let reconnect = nav_button(
+            text("Read / reconnect").size(14),
+            true,
+            (input.idle()
+                && !input.has_unsaved_changes
+                && !input.transport_opening
+                && !awaiting_choice)
+                .then_some(Message::Read),
+        );
+        let gear = nav_button(
+            text("⚙").size(26),
+            input.menu_open,
+            input.editing_allowed().then_some(Message::ToggleMenu),
+        );
+        let header: Element<'a, Message> = if wide {
+            row![brand, reconnect, navigation, gear]
+                .spacing(if size.width < 1050.0 { 8 } else { 24 })
+                .align_y(iced::Alignment::Center)
+                .height(Length::Fixed(60.0))
+                .padding(iced::Padding::default().left(22).right(22))
+                .into()
+        } else {
+            column![
+                row![brand, reconnect, space::horizontal(), gear]
+                    .spacing(4)
+                    .align_y(iced::Alignment::Center),
+                navigation
+            ]
+            .height(Length::Fixed(76.0))
+            .padding(iced::Padding::default().left(10).right(10))
+            .into()
+        };
+        let mut content = column![container(header).style(|_| container::Style {
+            background: Some(iced::Background::Color(Color::BLACK)),
+            text_color: Some(Color::WHITE),
+            ..Default::default()
+        })];
+        if input.monitor_transports
+            && let Some(controls) = transport_controls(input)
+        {
+            content = content.push(controls);
+        }
+        content
+            .push(
+                responsive(move |available| workspace(input, wide, available))
+                    .width(Fill)
+                    .height(Fill),
+            )
+            .height(Fill)
+            .into()
+    })
+    .width(Fill)
+    .height(Fill)
+    .into();
+    let confirm_close = input.closing == Closing::ConfirmDiscard;
+    let blocked =
+        input.menu_open || input.appearance.open || confirm_close || input.confirm_transport_switch;
+    let base = crate::widget::tester_capture::capture(
+        base,
+        !blocked && input.page == Page::Tester && input.tester.active(),
+        Message::Tester(crate::form::tester::Message::Pause),
+    );
+    let layers = iced::widget::stack![crate::widget::inert::guard(base, blocked)];
+    if input.appearance.open && !confirm_close && !input.confirm_transport_switch {
+        return layers
+            .push(
+                container(iced::widget::opaque(
+                    view::appearance::view(input.appearance, input.style).map(Message::Appearance),
+                ))
+                .padding(input.style.spacing.page_padding)
+                .center_x(Fill)
+                .center_y(Fill),
+            )
+            .into();
+    }
+    if input.menu_open && !confirm_close && !input.confirm_transport_switch {
+        let backdrop = iced::widget::mouse_area(space::Space::new().width(Fill).height(Fill))
+            .on_press(Message::DismissMenu);
+        let menu = container(iced::widget::opaque(application_menu(input)))
+            .align_right(Fill)
+            .padding(iced::Padding::default().top(42).right(10));
+        return layers.push(backdrop).push(menu).into();
+    }
+    let (title, detail, keep, discard, label) = if confirm_close {
+        (
+            "Discard unsaved changes?",
+            "Your unsaved changes will be lost when Byakko closes.",
+            Message::KeepEditing,
+            Message::Discard,
+            "Discard & close",
+        )
+    } else if input.confirm_transport_switch {
+        (
+            "Discard changes and switch connections?",
+            "Your unsaved edits for the selected connection will be discarded.",
+            Message::CancelTransportSwitch,
+            Message::ConfirmTransportSwitch,
+            "Discard & switch",
+        )
+    } else {
+        return layers.into();
+    };
+    let dialog = container(
+        column![
+            text(title).size(input.style.type_scale.section_title),
+            text(detail),
+            row![
+                button("Keep editing").on_press(keep),
+                button(label).on_press(discard)
+            ]
+            .spacing(input.style.spacing.m)
+            .wrap(),
+        ]
+        .spacing(input.style.spacing.l),
+    )
+    .max_width(480)
+    .padding(input.style.spacing.panel_padding)
+    .style(panels::floating_surface);
+    layers
+        .push(
+            container(iced::widget::opaque(dialog))
+                .padding(input.style.spacing.s as u16)
+                .center_x(Fill)
+                .center_y(Fill),
+        )
+        .into()
+}
+
+fn navigation<'a>(input: View<'a>) -> iced::widget::Row<'a, Message> {
+    let mut navigation = row![].spacing(2);
     for (label, page, available) in [
         ("Keys", Page::Keys, true),
         ("Macros", Page::Macros, input.session.macros().is_some()),
@@ -81,210 +240,448 @@ pub fn view<'a>(input: View<'a>) -> Element<'a, Message> {
             input.session.settings().is_some(),
         ),
         (
-            "Diagnostic capture",
+            "Diagnostics",
             Page::Archive,
             input.session.archive().is_some(),
         ),
-        ("Keyboard tester", Page::Tester, true),
+        ("Tester", Page::Tester, true),
     ] {
         if available {
-            navigation = navigation.push(panels::selectable_button(
-                input.style,
-                label,
+            navigation = navigation.push(nav_button(
+                text(label).size(14),
                 input.page == page || (page == Page::Lighting && input.page == Page::Picture),
                 input.editing_allowed().then_some(Message::Page(page)),
             ));
         }
     }
-    if !matches!(input.session.connection(), Connection::Connected { .. })
-        || input.live_updates_unavailable
-        || input.session.requires_manual_read()
-        || matches!(input.session.keymap().status(), Status::Unverified { .. })
-    {
-        navigation = navigation
-            .push(button("Read / reconnect").on_press_maybe(idle.then_some(Message::Read)));
+    navigation
+}
+
+fn transport_controls(input: View<'_>) -> Option<Element<'_, Message>> {
+    let controls = row![].spacing(8).align_y(iced::Alignment::Center);
+    let controls = match input.presence {
+        Availability::Ready(endpoint)
+            if input.selected_transport.is_some_and(|id| id != endpoint.id) =>
+        {
+            controls.push(transport_control(input, endpoint))
+        }
+        Availability::Choices { wired, receiver } => controls
+            .push(transport_control(input, wired))
+            .push(transport_control(input, receiver)),
+        _ if input.transport_scan_pending => controls,
+        _ => return None,
+    };
+    let controls = if input.transport_scan_pending {
+        controls.push(text("Checking connections…"))
+    } else {
+        controls
+    };
+    Some(container(controls.wrap()).padding([4, 10]).into())
+}
+
+fn application_menu(input: View<'_>) -> Element<'_, Message> {
+    let mut items = column![
+        button("Appearance")
+            .width(Fill)
+            .on_press(Message::Appearance(appearance::Message::Open))
+    ]
+    .spacing(5);
+    if input.monitor_transports {
+        items = items.push(
+            button("Find connections").width(Fill).on_press_maybe(
+                (input.can_choose_transport && !input.transport_scan_pending)
+                    .then_some(Message::RefreshTransports),
+            ),
+        );
     }
-    navigation = navigation.push(panels::selectable_button(
-        input.style,
-        "Appearance",
-        false,
-        input
-            .editing_allowed()
-            .then_some(Message::Appearance(appearance::Message::Open)),
-    ));
-    let base: Element<'a, Message> = container(
-        column![
-            text(&input.session.descriptor().device_name).size(input.style.type_scale.page_title),
-            navigation.wrap(),
-            responsive(move |size| workspace(
-                input,
-                size.width >= input.style.key_sidebar_breakpoint
-            )),
-        ]
-        .spacing(input.style.spacing.m)
-        .height(Fill),
-    )
-    .max_width(input.style.workspace_width)
-    .width(Fill)
-    .height(Fill)
-    .into();
-    let base = container(base)
-        .padding(input.style.spacing.page_padding)
-        .center_x(Fill)
-        .width(Fill)
-        .height(Fill)
-        .into();
-    let blocked = input.appearance.open || input.closing == Closing::ConfirmDiscard;
-    // Keep the workspace's widget ancestry stable when a modal opens or closes.
-    let base = crate::widget::tester_capture::capture(
-        base,
-        !blocked && input.page == Page::Tester && input.tester.active(),
-        Message::Tester(crate::form::tester::Message::Pause),
-    );
-    let layers = iced::widget::stack![crate::widget::inert::guard(base, blocked)];
-    if input.appearance.open && input.closing != Closing::ConfirmDiscard {
-        return layers
-            .push(
-                container(iced::widget::opaque(
-                    view::appearance::view(input.appearance, input.style).map(Message::Appearance),
-                ))
-                .padding(input.style.spacing.page_padding)
-                .center_x(Fill)
-                .center_y(Fill),
-            )
-            .into();
+    #[cfg(target_os = "linux")]
+    if let Some(access) = input.keyboard_access {
+        use crate::form::application::KeyboardAccess;
+        if *access == KeyboardAccess::ConfirmReceiver {
+            items = column![
+                text("Allow receiver live updates?").size(17),
+                text("Linux also gives programs running as your active desktop user access to key and pointer reports on this receiver interface. The permission persists after reconnecting.").size(14),
+                button("Allow receiver access").on_press(Message::AllowReceiverAccess),
+                button("Cancel").on_press(Message::CancelReceiverAccess),
+            ].spacing(8);
+        } else {
+            let enabled = *access != KeyboardAccess::Pending && input.editing_allowed();
+            items = items
+                .push(
+                    button("Set up keyboard access")
+                        .width(Fill)
+                        .on_press_maybe(enabled.then_some(Message::EnableKeyboardAccess)),
+                )
+                .push(
+                    button("Receiver live updates…")
+                        .width(Fill)
+                        .on_press_maybe(enabled.then_some(Message::ReviewReceiverAccess)),
+                );
+            match access {
+                KeyboardAccess::Pending => {
+                    items = items.push(text("Waiting for Linux permission setup…").size(13))
+                }
+                KeyboardAccess::Finished(message) => items = items.push(text(message).size(13)),
+                _ => {}
+            }
+        }
     }
-    if input.closing != Closing::ConfirmDiscard {
-        return layers.into();
-    }
-    let dialog = container(
-        column![
-            text("Discard unsaved changes?").size(input.style.type_scale.section_title),
-            text("Your unsaved changes will be lost when Byakko closes."),
-            row![
-                button("Keep editing").on_press(Message::KeepEditing),
-                button("Discard & close").on_press(Message::Discard)
-            ]
-            .spacing(input.style.spacing.m),
-        ]
-        .spacing(input.style.spacing.l),
-    )
-    .padding(input.style.spacing.page_padding)
-    .style(container::bordered_box);
-    layers
-        .push(
-            container(iced::widget::opaque(dialog))
-                .center_x(Fill)
-                .center_y(Fill),
-        )
+    container(items)
+        .padding(10)
+        .max_width(300)
+        .style(panels::floating_surface)
         .into()
 }
 
-fn workspace<'a>(input: View<'a>, wide: bool) -> Element<'a, Message> {
+fn transport_control<'a>(input: View<'a>, endpoint: &Endpoint) -> Element<'a, Message> {
+    if input.selected_transport == Some(endpoint.id.as_str()) {
+        text(format!("{} (selected)", endpoint.label)).into()
+    } else {
+        button(endpoint.label)
+            .on_press_maybe(
+                (input.can_choose_transport && !input.transport_scan_pending)
+                    .then(|| Message::ChooseTransport(endpoint.id.clone())),
+            )
+            .into()
+    }
+}
+
+fn nav_button(
+    label: iced::widget::Text<'static>,
+    active: bool,
+    message: Option<Message>,
+) -> Element<'static, Message> {
+    use iced::widget::button::Status;
+    button(label.height(34).align_y(iced::Alignment::Center))
+        .padding([0, 12])
+        .on_press_maybe(message)
+        .style(move |_theme, status| {
+            let enabled = status != Status::Disabled;
+            let highlighted =
+                enabled && (active || matches!(status, Status::Hovered | Status::Pressed));
+            iced::widget::button::Style {
+                // Contrast is computed against the button surface. The header
+                // is black even when the rest of the application uses a light theme.
+                background: Some(iced::Background::Color(if highlighted {
+                    Color::from_rgb8(55, 55, 60)
+                } else {
+                    Color::BLACK
+                })),
+                text_color: if !enabled {
+                    Color::from_rgb8(136, 136, 141)
+                } else if highlighted {
+                    Color::WHITE
+                } else {
+                    Color::from_rgb8(189, 189, 194)
+                },
+                border: iced::Border {
+                    color: Color::from_rgb8(109, 101, 169),
+                    width: if highlighted { 1.0 } else { 0.0 },
+                    radius: 5.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+fn workspace<'a>(input: View<'a>, wide: bool, size: iced::Size) -> Element<'a, Message> {
+    // In stacked layouts the board gives up vertical space first. Keep the
+    // inspector scroll areas usable when a short window also has a transport chooser.
+    let compact_stage_height = if size.width < 480.0 {
+        (size.height * 0.40).clamp(174.0, 237.0)
+    } else {
+        (size.height * 0.32).clamp(114.0, 237.0)
+    };
+    let inspector_height = if wide {
+        size.height
+    } else {
+        size.height - compact_stage_height
+    };
+
     let idle = input.idle();
-    if input.page == Page::Tester {
-        return view::tester::view(input.tester, input.style).map(Message::Tester);
-    }
-    if input.page == Page::Macros {
-        return macro_workspace(input, wide);
-    }
-    let board = board(input);
-    let mut details = column![status(input)].spacing(input.style.spacing.s);
-    if input.page == Page::Keys {
+    let detail: Element<'a, Message> = if input.page == Page::Macros {
+        macro_workspace(input)
+    } else if input.page == Page::Keys {
         let editable = input.editing_allowed()
             && input.session.keymap().status() == &Status::Ready
             && matches!(input.session.connection(), Connection::Connected { .. });
-        details = details.push(view::keymap::view(
+        let assignment = view::keymap::view(
             input.keys,
             input.session,
             input.files,
             editable,
             idle,
             input.style,
-        ));
-        let catalog = view::catalog::view(
-            &input.keys.catalog,
-            &input.session.descriptor().actions,
-            input.keys.selected_action(input.session.keymap()),
-            editable && input.keys.can_assign(input.session.keymap()),
-            idle,
-            input.style,
-        )
-        .map(Message::Keys);
-        if wide {
-            return row![
-                column![
-                    board,
-                    panels::vertical_scroll(input.style, details).height(Fill)
-                ]
-                .spacing(input.style.spacing.m)
-                .width(Fill)
-                .height(Fill),
-                container(catalog)
-                    .width(input.style.key_sidebar_width)
-                    .height(Fill),
-            ]
-            .spacing(input.style.spacing.l)
-            .height(Fill)
-            .into();
-        }
-        return column![
-            board,
-            row![
-                container(catalog).width(iced::Length::FillPortion(input.style.panes.detail)),
-                panels::vertical_scroll(input.style, details)
-                    .width(iced::Length::FillPortion(input.style.panes.sidebar)),
-            ]
-            .spacing(input.style.spacing.m)
-            .height(Fill)
-        ]
-        .spacing(input.style.spacing.m)
-        .height(Fill)
-        .into();
-    }
-    details = details.push(match input.page {
-        Page::Lighting | Page::Picture => lighting_workspace(input),
-        Page::Settings => match input.session.settings() {
-            Some(editor) => view::settings::view(
-                editor,
-                !input.files_busy
-                    && (!input.session.blocks_editing() || editor.submitted().is_some()),
-                idle && matches!(input.session.connection(), Connection::Connected { .. }),
-                input.style,
-            )
-            .map(Message::Settings),
-            None => text("Settings are unavailable for this keyboard.").into(),
-        },
-        Page::Archive => match input.session.archive() {
-            Some(capture) => view::archive::view(
-                input.files,
-                capture,
+        );
+        if input.keys.pane == keymap::Pane::Remap {
+            let whole_pane_scroll = inspector_height < 340.0;
+            let catalog = view::catalog::view(
+                &input.keys.catalog,
+                &input.session.descriptor().actions,
+                input.keys.selected_action(input.session.keymap()),
+                editable && input.keys.can_assign(input.session.keymap()),
                 idle,
-                matches!(input.session.connection(), Connection::Connected { .. }),
                 input.style,
+                whole_pane_scroll,
             )
-            .map(Message::Files),
-            None => text("Diagnostic capture is unavailable for this keyboard.").into(),
-        },
-        Page::Keys | Page::Macros | Page::Tester => unreachable!("handled workspace"),
-    });
-    let board = if wide {
+            .map(Message::Keys);
+            if whole_pane_scroll {
+                panels::vertical_scroll(
+                    input.style,
+                    column![assignment, catalog].spacing(input.style.spacing.m),
+                )
+                .id("action-catalog")
+                .on_scroll(|_| {
+                    Message::Keys(keymap::Message::Catalog(
+                        crate::form::catalog::Message::Scrolled,
+                    ))
+                })
+                .height(Fill)
+                .into()
+            } else {
+                column![
+                    container(
+                        panels::vertical_scroll(input.style, assignment).height(Length::Shrink)
+                    )
+                    .max_height((inspector_height * 0.3).clamp(64.0, 150.0)),
+                    catalog,
+                ]
+                .height(Fill)
+                .into()
+            }
+        } else {
+            panels::vertical_scroll(input.style, assignment)
+                .height(Fill)
+                .into()
+        }
+    } else if input.page == Page::Tester {
+        view::tester::view(input.tester, input.style).map(Message::Tester)
+    } else {
+        match input.page {
+            Page::Lighting | Page::Picture => lighting_workspace(input),
+            Page::Settings => match input.session.settings() {
+                Some(editor) => view::settings::view(
+                    editor,
+                    !input.files_busy
+                        && (!input.session.blocks_editing() || editor.submitted().is_some()),
+                    idle && matches!(input.session.connection(), Connection::Connected { .. }),
+                    input.style,
+                )
+                .map(Message::Settings),
+                None => text("Settings are unavailable for this keyboard.").into(),
+            },
+            Page::Archive => match input.session.archive() {
+                Some(capture) => view::archive::view(
+                    input.files,
+                    capture,
+                    idle,
+                    matches!(input.session.connection(), Connection::Connected { .. }),
+                    input.style,
+                )
+                .map(Message::Files),
+                None => text("Diagnostic capture is unavailable for this keyboard.").into(),
+            },
+            Page::Keys | Page::Macros | Page::Tester => unreachable!("handled workspace"),
+        }
+    };
+    let inspector = container(detail)
+        .id("workspace-inspector")
+        .padding(if wide { 16 } else { 8 })
+        .width(Fill)
+        .height(Fill)
+        .style(|theme| container::Style {
+            background: Some(iced::Background::Color(
+                theme.extended_palette().background.weak.color,
+            )),
+            ..Default::default()
+        });
+    if wide {
         row![
-            container(board).width(Fill),
-            space().width(input.style.key_sidebar_width)
+            container(stage(input, true)).width(Fill).height(Fill),
+            inspector.width(Length::Fixed((size.width * 0.44).round().max(512.0))),
         ]
-        .spacing(input.style.spacing.l)
+        .height(Fill)
         .into()
     } else {
-        board
-    };
-    column![board, details.height(Fill)]
-        .spacing(input.style.spacing.m)
+        column![
+            container(stage(input, false)).height(Length::Fixed(compact_stage_height)),
+            inspector,
+        ]
         .height(Fill)
         .into()
+    }
+}
+
+fn stage<'a>(input: View<'a>, wide: bool) -> Element<'a, Message> {
+    responsive(move |size| {
+        let board_title = if input.page == Page::Tester {
+            format!(
+                "{} {}",
+                input.tester.layout.standard, input.tester.layout.size
+            )
+        } else {
+            input.session.descriptor().device_name.clone()
+        };
+        let portrait = !wide && size.width <= 650.0;
+        let spacious = wide && size.width >= 500.0;
+        let picker = || -> Element<'a, Message> {
+            if !matches!(input.page, Page::Keys | Page::Macros) {
+                return text("").into();
+            }
+            let choices: Vec<KeyOption> = input
+                .session
+                .descriptor()
+                .keys
+                .iter()
+                .filter(|key| key.visible)
+                .map(|key| KeyOption {
+                    id: key.id.clone(),
+                    label: key.label.clone(),
+                })
+                .collect();
+            let selected = choices
+                .iter()
+                .find(|choice| Some(&choice.id) == input.keys.selected.as_ref())
+                .cloned();
+            crate::widget::controls::pick_list(choices, selected, |choice: KeyOption| {
+                Message::Keys(keymap::Message::Key(choice.id))
+            })
+            .width(Length::Fixed(115.0))
+            .into()
+        };
+        let layers: Element<'a, Message> = if matches!(input.page, Page::Keys | Page::Macros) {
+            view::keymap::layers(
+                input.keys,
+                input.session,
+                input.editing_allowed(),
+                input.style,
+            )
+            .into()
+        } else {
+            text("").into()
+        };
+        if size.width < 480.0 && !wide && size.height < 200.0 {
+            let controls = row![
+                text(board_title.clone()).size(20),
+                space::horizontal(),
+                layers,
+                picker(),
+            ]
+            .height(34)
+            .align_y(iced::Alignment::Center)
+            .spacing(4);
+            return column![controls, board(input), container(status(input)).height(20)]
+                .padding([2, 6])
+                .width(Fill)
+                .height(Fill)
+                .into();
+        }
+        if !wide && size.height < 200.0 {
+            // On a short window, put controls beside the board. Stacking
+            // two control rows above and below it leaves only a sliver for keys.
+            let rail = column![
+                row![
+                    text(board_title.clone()).size(20),
+                    space::horizontal(),
+                    layers
+                ]
+                .align_y(iced::Alignment::Center),
+                picker(),
+                status(input),
+            ]
+            .spacing(4)
+            .padding(4)
+            .width(174)
+            .height(Fill);
+            return row![rail, board(input)].width(Fill).height(Fill).into();
+        }
+        let mut header = row![
+            text(board_title.clone()).size(if spacious { 32 } else { 22 }),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if !wide && !portrait {
+            header = header.push(picker());
+        }
+        header = header.push(layers);
+        let header = header
+            .padding(
+                iced::Padding::default()
+                    .left(if spacious { 22 } else { 10 })
+                    .right(if spacious { 22 } else { 10 }),
+            )
+            .height(Length::Fixed(if spacious { 68.0 } else { 40.0 }));
+        let mut footer = row![status(input)]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+        if wide || portrait {
+            footer = footer.push(picker());
+        }
+        let footer = footer
+            .padding(
+                iced::Padding::default()
+                    .left(if spacious { 22 } else { 10 })
+                    .right(if spacious { 22 } else { 10 }),
+            )
+            .height(Length::Fixed(if wide {
+                52.0
+            } else if portrait {
+                47.0
+            } else {
+                23.0
+            }));
+        container(column![header, board(input), footer].height(Fill))
+            .height(Fill)
+            .width(Fill)
+            .style(|theme| container::Style {
+                background: Some(iced::Background::Color(
+                    theme.extended_palette().background.base.color,
+                )),
+                ..Default::default()
+            })
+            .into()
+    })
+    .height(Fill)
+    .width(Fill)
+    .into()
 }
 
 fn board<'a>(input: View<'a>) -> Element<'a, Message> {
+    if input.page == Page::Tester {
+        let form = input.tester;
+        let colors = form
+            .keys
+            .iter()
+            .filter_map(|key| {
+                let usage = key.position?;
+                let color = if form.test.held().any(|held| held == usage) {
+                    [35, 112, 70]
+                } else if form.test.tested().contains(&usage) {
+                    [36, 79, 123]
+                } else {
+                    return None;
+                };
+                Some((key.id.clone(), color))
+            })
+            .collect();
+        let selected = form
+            .inspected
+            .and_then(|usage| form.keys.iter().find(|key| key.position == Some(usage)))
+            .map(|key| key.id.clone());
+        return keyboard::colored_view_with_labels(
+            input.style,
+            form.keys.iter().collect(),
+            selected,
+            colors,
+            Default::default(),
+            |key| {
+                key.position
+                    .map(|usage| Message::Tester(tester::Message::Inspect(usage)))
+            },
+        );
+    }
     let descriptor = input.session.descriptor();
     let labels = keyboard::labels_for_layer(
         descriptor,
@@ -338,7 +735,7 @@ fn board<'a>(input: View<'a>) -> Element<'a, Message> {
     )
 }
 
-fn macro_workspace<'a>(input: View<'a>, wide: bool) -> Element<'a, Message> {
+fn macro_workspace<'a>(input: View<'a>) -> Element<'a, Message> {
     let (Some(editor), Some(library)) = (input.session.macros(), input.session.macro_library())
     else {
         return text("Macros are unavailable for this keyboard.").into();
@@ -357,6 +754,34 @@ fn macro_workspace<'a>(input: View<'a>, wide: bool) -> Element<'a, Message> {
         })
         .map(|binding| binding.slot.clone())
         .collect();
+    let binding_actions: Vec<_> = editor
+        .capabilities()
+        .bindings
+        .iter()
+        .filter(|binding| binding.slot == editor.slot())
+        .map(|binding| &binding.action)
+        .collect();
+    let bound_keys = input
+        .session
+        .keymap()
+        .baseline()
+        .map(|snapshot| {
+            let binding_actions = &binding_actions;
+            snapshot
+                .bindings
+                .iter()
+                .flat_map(|(layer, keys)| {
+                    keys.iter().filter_map(move |(key, action)| {
+                        if binding_actions.contains(&action) {
+                            Some(format!("{layer} · {key}"))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let program = editor.draft();
     let phase = if input.recording_pending {
         view::recording::Phase::Waiting
@@ -366,6 +791,7 @@ fn macro_workspace<'a>(input: View<'a>, wide: bool) -> Element<'a, Message> {
         }
     } else {
         view::recording::Phase::Idle {
+            empty: program.is_none_or(|program| program.events.is_empty()),
             editable: idle
                 && editor.status() == &Status::Ready
                 && program.is_some_and(|program| {
@@ -376,17 +802,6 @@ fn macro_workspace<'a>(input: View<'a>, wide: bool) -> Element<'a, Message> {
                 }),
         }
     };
-    let keyboard = column![
-        board(input),
-        view::keymap::layers(
-            input.keys,
-            input.session,
-            input.editing_allowed(),
-            input.style
-        ),
-        status(input),
-    ]
-    .spacing(input.style.spacing.s);
     view::macros::view(
         view::macros::View {
             form: input.macros,
@@ -402,11 +817,13 @@ fn macro_workspace<'a>(input: View<'a>, wide: bool) -> Element<'a, Message> {
                 .filter(|(layer, key)| input.session.descriptor().key_is_writable(layer, key)),
             bound_action: input.keys.selected_action(input.session.keymap()),
             bound_slots,
+            bound_keys,
+            assignment_ready: input.session.keymap().status() == &Status::Ready
+                && !input.session.keymap().dirty(),
+            recording: input.session.recording() || input.recording_pending,
             scanning: input.session.catalog_scanning(),
             style: input.style,
-            wide,
         },
-        keyboard.into(),
         view::recording::controls(input.recording_options, phase, input.style).map(Message::Record),
         program
             .filter(|_| input.session.recording())
@@ -543,12 +960,28 @@ fn lighting_workspace<'a>(input: View<'a>) -> Element<'a, Message> {
         .into()
 }
 
-/// Reserve a stable status area, including when there is no message. Long
-/// diagnostics wrap and scroll here without moving the editor controls.
+/// Use the available footer width for a single line. The tooltip preserves
+/// the full diagnostic on small windows.
 fn status<'a>(input: View<'a>) -> Element<'a, Message> {
-    panels::vertical_scroll(input.style, text(notice(input).unwrap_or_default()))
-        .height(input.style.status_height)
-        .into()
+    let Some(message) = notice(input) else {
+        return space::horizontal().into();
+    };
+    let line = container(
+        text(message.split_whitespace().collect::<Vec<_>>().join(" "))
+            .size(14)
+            .wrapping(text::Wrapping::None),
+    )
+    .center_y(Fill)
+    .width(Fill)
+    .clip(true);
+    iced::widget::tooltip(
+        line,
+        container(text(message).size(14)).max_width(420),
+        iced::widget::tooltip::Position::Top,
+    )
+    .style(container::bordered_box)
+    .padding(6)
+    .into()
 }
 
 pub(crate) fn notice(input: View<'_>) -> Option<String> {
@@ -556,14 +989,40 @@ pub(crate) fn notice(input: View<'_>) -> Option<String> {
         return Some("Waiting for the operation before closing…".into());
     }
     match input.presence {
-        Availability::Missing => return Some("Keyboard disconnected. Edits kept.".into()),
+        Availability::Missing => {
+            return Some(if input.selected_transport.is_some() {
+                "Keyboard disconnected. Edits kept.".into()
+            } else {
+                "No keyboard connection found.".into()
+            });
+        }
         Availability::Ambiguous { count } => {
-            return Some(format!("{count} keyboards found. Connect one at a time."));
+            return Some(format!(
+                "{count} configuration endpoints found. Leave at most one wired USB connection and one 2.4 GHz receiver connected."
+            ));
         }
         Availability::Error(_) => {
             return Some("Keyboard discovery failed. Try Read / reconnect.".into());
         }
-        Availability::Unknown | Availability::Ready { .. } => {}
+        Availability::Choices { .. } if input.selected_transport.is_none() => {
+            return Some("Choose a connection to read the keyboard.".into());
+        }
+        Availability::Choices { .. }
+            if input
+                .selected_transport
+                .is_some_and(|id| !input.presence.contains(id)) =>
+        {
+            return Some("Selected connection unavailable. Choose a connection to switch.".into());
+        }
+        Availability::Ready(endpoint)
+            if input.selected_transport.is_some_and(|id| id != endpoint.id) =>
+        {
+            return Some(format!(
+                "Selected connection unavailable. Choose {} to switch.",
+                endpoint.label
+            ));
+        }
+        Availability::Unknown | Availability::Ready(_) | Availability::Choices { .. } => {}
     }
     if input.session.busy() {
         return (!input.notice.is_empty()).then(|| input.notice.into());

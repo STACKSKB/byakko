@@ -1,4 +1,27 @@
-# Linux source-checkout setup (pre-alpha)
+# Linux source-checkout setup (alpha)
+
+In the native desktop app, open the gear menu at the top right and choose **Set up keyboard access**.
+Approve the system prompt. Byakko retries an initial read when the selected keyboard is idle.
+Use **Read / reconnect** to retry manually. **Find connections** refreshes the device list.
+A foreground terminal uses sudo. GUI launches, redirected standard input, and background terminal jobs use the graphical polkit agent. If the desktop has no running polkit authentication
+agent, launch Byakko as your ordinary user from a terminal and click the button
+there to authenticate through sudo. Run the configurator without `--demo` for this action.
+
+This installs `/etc/udev/rules.d/71-byakko-seat.rules`, reloads udev rules, and requests a
+change event for attached matching configuration nodes. It requires udev,
+active-seat uaccess support and GNU core utilities including sha256sum. Both wired
+USB (3151:4015) and receiver (3151:4011) configuration interfaces qualify.
+The default setup leaves the notification and typing interfaces unchanged.
+For automatic updates on the observed 3151:4011 receiver, open the gear menu and choose **Receiver live updates…**,
+review the input access it grants, then choose **Allow receiver access**. The additional
+rule matches USB interface 1 and its exact observed report descriptor. It grants the
+active seat user hidraw access to the whole interface, including keyboard and pointer
+reports. Byakko consumes the vendor notification report. To revoke this opt-in, remove
+`/etc/udev/rules.d/71-byakko-receiver-events.rules`, reload udev rules and unplug and
+replug the receiver. The default configuration rule can remain installed.
+To remove this setup, remove the named rule as administrator, reload udev rules, and reconnect.
+
+### Manual installation for wired USB
 
 Byakko uses native hidraw access. The application runs as your desktop user;
 installing the device permission rule requires administrator access once.
@@ -85,15 +108,12 @@ while the onboard-change listener reports a permission error. Manual refresh
 remains available; installing this rule does not establish automatic onboard
 synchronization on Linux.
 
-The Windows input capability capture establishes the report shape, but not the
-complete Linux hidraw descriptor. Before extending the helper, capture that
-node's full `device/report_descriptor` from sysfs, its USB interface number and
-physical USB ancestor, and verify that it belongs to the selected keyboard.
-The Linux node may expose other reports on the same interface. Do not substitute
-the small synthetic parser test fixture for a complete captured descriptor, or
-grant access to every node matching the keyboard VID/PID. No live Linux input
-node was available during the 2026-09-27 packaging review, so this permission
-and physical listener acceptance gate remains open.
+On the observed Linux Nia87 receiver (3151:4011), USB interface 1 carries
+notification report ID 5 alongside keyboard, mouse, consumer and system
+input reports. A hidraw ACL applies to that entire interface. Granting the
+desktop user access would expose these other reports to processes running
+as that user. The setup rule grants configuration access on interface 2.
+Use **Read / reconnect** to load changes made using the physical keyboard.
 
 The helper prints `nia87-config` only on a match. `uaccess` grants access through
 the active local desktop seat; an SSH/RDP/headless session may not receive that

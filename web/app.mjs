@@ -29,14 +29,14 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
   });
   let tab = "keymap", renderedTarget = null, layer = runtime.view.descriptor.layers[0]?.id, key = runtime.view.descriptor.keys[0]?.id;
   const recorder = createRecorder({doc, win, runtime, now, redraw: render});
-  const keymap = createKeymapForm({doc, runtime});
+  const keymap = createKeymapForm({doc, runtime, redraw: render});
   const settings = createSettingsForm({doc, runtime});
   const discard = createDiscardDialog({doc, win});
   const macros = createMacroForm({doc, win, runtime, storage, recorder, redraw: render, navigate, confirmDiscard: discard.confirm});
-  const lighting = createLightingForm({doc, win, runtime, redraw: render, navigate});
+  const lighting = createLightingForm({doc, win, codec, runtime, redraw: render, navigate, confirmDiscard: discard.confirm});
   const diagnostics = createDiagnosticsForm({doc, win, runtime});
   const backups = createBackups({doc, win, storage, runtime});
-  const board = createKeyboard({doc, redraw: () => render({keySelectionOnly: true}),
+  const board = createKeyboard({doc, redraw: render,
     selectLayer: selected => { layer = selected; render(); }, selectKey: selected => { key = selected; }});
   root.replaceChildren();
   const appearance = createAppearance(doc, win);
@@ -44,7 +44,7 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
   const header = node(doc, "header", undefined, "topbar");
   const brand = node(doc, "div", undefined, "brand");
   const mark = node(doc, "img", undefined, "brand-mark");
-  mark.src = "assets/byakko.svg"; mark.alt = "";
+  mark.src = "assets/byakko.png"; mark.alt = "";
   brand.append(mark, node(doc, "strong", "Byakko"), node(doc, "small", "Keyboard configurator"));
   const connection = node(doc, "div", undefined, "connection");
   let connectionParts = null;
@@ -57,9 +57,16 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
   status.setAttribute("aria-live", "polite");
   const keyboard = node(doc, "div", undefined, "keyboard-area");
   const panel = node(doc, "section", undefined, "panel");
-  header.append(brand, connection);
+  const headerMore = node(doc, "details", undefined, "header-more");
+  headerMore.append(node(doc, "summary", "More"));
+  const moreMenu = node(doc, "div", undefined, "header-more-menu");
+  const moreAppearance = button(doc, "Appearance", () => { headerMore.open = false; appearance.button.click(); });
+  const moreBackups = button(doc, "View backups", () => { headerMore.open = false; sidebar.querySelector("[data-backups]")?.click(); });
+  moreMenu.append(moreAppearance, moreBackups);
+  headerMore.append(moreMenu);
+  header.append(brand, sidebar, connection, headerMore);
   main.append(status, keyboard, panel);
-  workspace.append(sidebar, main);
+  workspace.append(main);
   shell.append(header, workspace, discard.dialog, backups.dialog, diagnostics.dialog, appearance.dialog);
   root.append(shell);
 
@@ -69,6 +76,7 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
   }
   function navigate(selected) {
     if (selected !== "macros") void recorder.stop();
+    headerMore.open = false;
     tab = selected;
     if (selected === "settings") settingsAutoRead = true;
     render();
@@ -141,6 +149,8 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
       item.setAttribute("aria-current", tab === id ? "page" : "false");
     }
     sidebar.querySelector("[data-backups]").disabled = view.recording;
+    moreAppearance.disabled = view.recording;
+    moreBackups.disabled = view.recording;
   }
   function renderAttention(target, view) {
     const features = tab === "lighting" ? ["lighting", "picture"] : tab === "macros" ? ["macros", "keymap"] : [tab];
@@ -228,7 +238,7 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
     }
     return true;
   }
-  function render({keySelectionOnly = false} = {}) {
+  function render() {
     if (disposed) return;
     const view = runtime.view, selection = {tab, layer, key};
     const active = doc.activeElement;
@@ -237,9 +247,11 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
     const pageScroll = doc.scrollingElement?.scrollTop;
     const openDetails = new Set([...panel.querySelectorAll("details[open] summary")].map(summary => summary.textContent));
     const listScroll = panel.querySelector(".slot-list")?.scrollTop ?? 0;
-    const nextKeyboard = keySelectionOnly ? null : node(doc, "div");
+    const panelScroll = panel.scrollTop;
+    const eventScroll = panel.querySelector(".event-list")?.scrollTop ?? 0;
+    const nextKeyboard = node(doc, "div");
     const nextPanel = node(doc, "section");
-    if (nextKeyboard) board.render(nextKeyboard, view, selection, macros.names, lighting);
+    board.render(nextKeyboard, view, selection, macros.names, lighting);
     if (tab === "keymap") keymap.render(nextPanel, view, selection, macros.names);
     else if (tab === "macros") macros.render(nextPanel, view, selection);
     else if (tab === "lighting") lighting.render(nextPanel, view, selection);
@@ -256,17 +268,19 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
     const sameTarget = renderedTarget && Object.keys(target).every(field => target[field] === renderedTarget[field]);
     const sameKeyboardTarget = renderedTarget && ["tab", "layer", "generation", "connection"]
       .every(field => target[field] === renderedTarget[field]);
-    const keptKeyboard = nextKeyboard && sameKeyboardTarget && preserveActiveControl(keyboard, nextKeyboard, active);
+    const keptKeyboard = sameKeyboardTarget && preserveActiveControl(keyboard, nextKeyboard, active);
     const keptPanel = !keptKeyboard && sameTarget && preserveActiveControl(panel, nextPanel, active);
+    panel.className = `panel panel-${tab}`;
     renderConnection();
     renderSidebar(view);
-    if (!nextKeyboard) board.select(keyboard, key);
-    else if (!keptKeyboard) keyboard.replaceChildren(...nextKeyboard.childNodes);
+    if (!keptKeyboard) keyboard.replaceChildren(...nextKeyboard.childNodes);
     if (!keptPanel) panel.replaceChildren(...nextPanel.childNodes);
     renderedTarget = target;
     keyboard.querySelector(".keyboard-scroll").scrollLeft = keyboardScroll;
     sidebar.scrollTop = sidebarScroll;
     if (panel.querySelector(".slot-list")) panel.querySelector(".slot-list").scrollTop = listScroll;
+    panel.scrollTop = panelScroll;
+    if (panel.querySelector(".event-list")) panel.querySelector(".event-list").scrollTop = eventScroll;
     if (runtime.host.phase === "Preparing") {
       for (const control of [...panel.querySelectorAll("button,input,select"), ...keyboard.querySelectorAll("button")]) {
         if (!control.dataset.hostStop) control.disabled = true;

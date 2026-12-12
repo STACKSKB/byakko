@@ -12,8 +12,8 @@ use crate::{
 use byakko_core::projection::tester::{self, Legends, Size, Standard};
 use iced::widget::button as button_style;
 use iced::{
-    Color, Element, Fill,
-    widget::{column, container, pin, responsive, row, scrollable, space, stack, text},
+    Element, Fill,
+    widget::{column, container, responsive, row, space, text},
 };
 use std::fmt;
 
@@ -54,13 +54,12 @@ pub fn view<'a>(form: &'a Form, style: &'a UiStyle) -> Element<'a, Message> {
             form.test.total_repeats()
         ))
         .size(12),
-        space::horizontal(),
         text(last).size(12),
     ]
     .spacing(style.spacing.m)
-    .align_y(iced::Alignment::Center);
-    let mut body =
-        column![controls(form, style), board(form, style), counters].spacing(style.spacing.s);
+    .align_y(iced::Alignment::Center)
+    .wrap();
+    let mut body = column![controls(form, style), counters].spacing(style.spacing.s);
     if !form.notice.is_empty() {
         body = body.push(text(&form.notice).size(12));
     }
@@ -188,7 +187,7 @@ fn controls<'a>(form: &'a Form, style: &'a UiStyle) -> Element<'a, Message> {
             .spacing(style.spacing.s)
             .align_y(iced::Alignment::Center)
             .into()
-        } else {
+        } else if size.width >= 580.0 {
             column![
                 row![input_label, source, refresh, start, reset, status]
                     .spacing(style.spacing.s)
@@ -196,6 +195,22 @@ fn controls<'a>(form: &'a Form, style: &'a UiStyle) -> Element<'a, Message> {
                 row![layout_label, standard, board_size, legends]
                     .spacing(style.spacing.s)
                     .align_y(iced::Alignment::Center),
+            ]
+            .spacing(style.spacing.s)
+            .into()
+        } else {
+            column![
+                row![input_label, source]
+                    .spacing(style.spacing.s)
+                    .align_y(iced::Alignment::Center),
+                row![refresh, start, reset, status]
+                    .spacing(style.spacing.s)
+                    .align_y(iced::Alignment::Center)
+                    .wrap(),
+                row![layout_label, standard, board_size, legends]
+                    .spacing(style.spacing.s)
+                    .align_y(iced::Alignment::Center)
+                    .wrap(),
             ]
             .spacing(style.spacing.s)
             .into()
@@ -254,27 +269,31 @@ fn chatter<'a>(form: &'a Form, style: &'a UiStyle) -> Element<'a, Message> {
             form.test.candidate_count()
         ))
         .size(style.type_scale.section_title),
-        space::horizontal(),
-        text("Threshold").size(12),
-        focus_control::select(
-            pick_list([5_u64, 10, 20, 30, 50], Some(threshold), |ms| {
-                Message::Threshold(ms * 1_000)
-            })
-            .on_open(Message::Pause)
-            .text_size(12),
-            [5_u64, 10, 20, 30, 50]
-                .into_iter()
-                .map(|ms| Message::Threshold(ms * 1_000))
-                .collect(),
-            [5_u64, 10, 20, 30, 50]
-                .iter()
-                .position(|choice| *choice == threshold),
-            true,
-        ),
-        text("ms").size(12),
+        row![
+            text("Threshold").size(12),
+            focus_control::select(
+                pick_list([5_u64, 10, 20, 30, 50], Some(threshold), |ms| {
+                    Message::Threshold(ms * 1_000)
+                })
+                .on_open(Message::Pause)
+                .text_size(12),
+                [5_u64, 10, 20, 30, 50]
+                    .into_iter()
+                    .map(|ms| Message::Threshold(ms * 1_000))
+                    .collect(),
+                [5_u64, 10, 20, 30, 50]
+                    .iter()
+                    .position(|choice| *choice == threshold),
+                true,
+            ),
+            text("ms").size(12)
+        ]
+        .spacing(style.spacing.xs)
+        .align_y(iced::Alignment::Center),
     ]
     .spacing(style.spacing.s)
-    .align_y(iced::Alignment::Center);
+    .align_y(iced::Alignment::Center)
+    .wrap();
     let entries: Element<'_, Message> = if form.test.recent_candidates().is_empty() {
         text("No candidates").size(12).into()
     } else {
@@ -411,51 +430,4 @@ fn key_label(form: &Form, usage: u16) -> String {
         .into_iter()
         .find(|key| key.usage == Some(usage))
         .map_or_else(|| format!("HID {usage:02X}"), |key| key.label)
-}
-fn board<'a>(form: &'a Form, style: &'a UiStyle) -> Element<'a, Message> {
-    responsive(move |size| {
-        let keys = tester::layout_for(form.layout);
-        let (width, height) = tester::layout_bounds(&keys);
-        let unit = (size.width / width.max(1.0))
-            .min(size.height / height.max(1.0))
-            .clamp(style.board.min_unit, style.board.max_unit);
-        let held: std::collections::BTreeSet<_> = form.test.held().collect();
-        let base: Element<'_, Message> = space().width(width * unit).height(height * unit).into();
-        let board = keys.into_iter().fold(stack![base], |board, key| {
-            let is_held = key.usage.is_some_and(|usage| held.contains(&usage));
-            let tested = key
-                .usage
-                .is_some_and(|usage| form.test.tested().contains(&usage));
-            let width = key.width * unit - style.board.key_gap;
-            let height = key.height * unit - style.board.key_gap;
-            let key_button = button(
-                text(key.label.clone())
-                    .size(style.board.key_label_size)
-                    .center(),
-            )
-            .width(width)
-            .height(height)
-            .padding(0)
-            .on_press_maybe(key.usage.map(Message::Inspect))
-            .style(move |theme, status| {
-                let mut appearance = button_style::secondary(theme, status);
-                if is_held {
-                    appearance.background = Some(Color::from_rgb8(35, 112, 70).into());
-                    appearance.text_color = Color::WHITE;
-                } else if tested {
-                    appearance.background = Some(Color::from_rgb8(36, 79, 123).into());
-                    appearance.text_color = Color::WHITE;
-                }
-                appearance
-            });
-            board.push(pin(key_button).position([key.x * unit, key.y * unit]))
-        });
-        scrollable(board)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new(),
-            ))
-            .into()
-    })
-    .height(310)
-    .into()
 }

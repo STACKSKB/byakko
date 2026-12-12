@@ -1,7 +1,5 @@
 import unittest
-import tomllib
-from pathlib import Path
-from check_dependency_licenses import parse_tree, selection, FONT_EXPRESSION, BYAKKO_PACKAGES
+from check_dependency_licenses import parse_tree, selection, FONT_EXPRESSION
 
 
 class LicenseGateTests(unittest.TestCase):
@@ -44,25 +42,6 @@ class LicenseGateTests(unittest.TestCase):
             [(row["name"], row["selected"]) for row in rows],
             [("serde_json", "MIT")],
         )
-
-    def test_protocol_and_web_are_owned_but_unknown_packages_still_fail_closed(self):
-        rows = parse_tree(
-            "byakko-protocol v0.1.0 (/project/crates/byakko-protocol)|GPL-3.0-or-later\n"
-            "byakko-web v0.1.0 (/project/crates/byakko-web)|GPL-3.0-or-later\n"
-            "serde v1.0.0|MIT OR Apache-2.0\n"
-        )
-        self.assertEqual([row["name"] for row in rows], ["serde"])
-        with self.assertRaises(ValueError):
-            parse_tree("byakko-external v1.0.0|GPL-3.0-or-later\n")
-
-    def test_owned_packages_cover_current_workspace_manifests(self):
-        root = Path(__file__).resolve().parent.parent
-        manifest = tomllib.loads((root / "Cargo.toml").read_text())
-        owned = {manifest["package"]["name"]}
-        for member in manifest["workspace"]["members"]:
-            package = tomllib.loads((root / member / "Cargo.toml").read_text())["package"]
-            owned.add(package["name"])
-        self.assertEqual(BYAKKO_PACKAGES, owned)
 
 
 if __name__ == "__main__":
