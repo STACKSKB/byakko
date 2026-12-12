@@ -1,6 +1,6 @@
 use super::Result;
 use crate::hid::{
-    HidApi, HidDevice,
+    Bus, HidApi, HidDevice,
     selection::{self, Identity, same_path},
 };
 use byakko_protocol::nia87::receiver::{self, RelayError, Status};
@@ -39,6 +39,8 @@ fn lock_error(error: std::fs::TryLockError) -> Box<dyn std::error::Error + Send 
     }
 }
 
+/// An admitted USB configuration collection (cable or receiver). Bluetooth
+/// inventory entries are never converted to this persisted candidate format.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
     pub path: String,
@@ -56,6 +58,7 @@ pub struct Candidate {
 impl Candidate {
     pub fn identity(&self) -> Identity {
         Identity {
+            bus: Bus::Usb,
             path: self.path.clone(),
             physical_device: self.physical_device.clone(),
             vendor_id: self.vid,
@@ -173,7 +176,8 @@ impl From<selection::SelectionError> for TargetSelectionError {
 }
 
 fn is_nia87_configuration_candidate(identity: &Identity) -> bool {
-    identity.vendor_id == 0x3151
+    identity.bus == Bus::Usb
+        && identity.vendor_id == 0x3151
         && matches!(identity.product_id, RECEIVER_PID | WIRED_PID)
         && identity.usage_page == 0xffff
         && identity.usage == 2
@@ -236,9 +240,34 @@ pub fn select_candidate<'a>(
     }
 }
 
-/// Enumerate matching collections without opening a handle or sending reports.
+/// Native discovery is metadata-only. A Bluetooth keyboard may be present
+/// without exposing any supported configuration collection.
+pub struct Inventory {
+    pub configuration: Availability,
+    pub bluetooth_keyboard: bool,
+}
+
+pub fn discover() -> Inventory {
+    match HidApi::new() {
+        Ok(api) => inventory(&api),
+        Err(error) => Inventory {
+            configuration: Availability::EnumerationFailed(error.to_string()),
+            bluetooth_keyboard: false,
+        },
+    }
+}
+
+fn inventory(api: &HidApi) -> Inventory {
+    Inventory {
+        configuration: classify(Ok(matching_candidates(api, None))),
+        bluetooth_keyboard: api
+            .bluetooth_devices()
+            .any(|device| device.has_keyboard_collection()),
+    }
+}
+
 pub fn availability() -> Availability {
-    classify(candidates())
+    discover().configuration
 }
 
 fn classify(result: Result<Vec<Candidate>>) -> Availability {
@@ -252,11 +281,12 @@ pub fn candidates() -> Result<Vec<Candidate>> {
 
 fn matching_candidates(api: &HidApi, selected_path: Option<&str>) -> Vec<Candidate> {
     api.device_list()
+        .filter(|device| device.bus_type() == Bus::Usb)
         .filter_map(|device| {
             let identity = device.identity();
-            if !is_nia87_configuration_candidate(&identity)
-                && !selected_path.is_some_and(|path| same_path(path, &identity.path))
-            {
+            let supported =
+                device.configuration_report && is_nia87_configuration_candidate(&identity);
+            if !supported && !selected_path.is_some_and(|path| same_path(path, &identity.path)) {
                 return None;
             }
             Some(Candidate {
@@ -275,17 +305,19 @@ fn matching_candidates(api: &HidApi, selected_path: Option<&str>) -> Vec<Candida
 }
 
 pub fn open_unique() -> Result<(Candidate, HidDevice)> {
-    let list = candidates()?;
-    match list.len() {
-        0 => return Err(TargetSelectionError::Missing.into()),
-        1 => {}
-        count => return Err(TargetSelectionError::Ambiguous(count).into()),
-    }
-    let candidate = list.into_iter().next().unwrap();
     let api = HidApi::new()?;
-    let path = CString::new(candidate.path.as_str())?;
-    let device = api.open_path(&path)?;
-    Ok((candidate, device))
+    let list = matching_candidates(&api, None);
+    let candidate = match list.as_slice() {
+        [] => return Err(TargetSelectionError::Missing.into()),
+        [candidate] => candidate,
+        _ => return Err(TargetSelectionError::Ambiguous(list.len()).into()),
+    };
+    open_selected(
+        &Target::from_candidate(candidate)?,
+        &list,
+        |path| api.open_path(path),
+        HidDevice::product_id,
+    )
 }
 
 /// Re-enumerate once, require the selected collection identity to remain
@@ -645,6 +677,68 @@ mod tests {
         };
         let receiver = candidate("nia87-receiver");
         (wired, receiver)
+    }
+
+    #[test]
+    fn bluetooth_and_wrong_shaped_collections_cannot_become_usb_targets() {
+        use crate::hid::{Bus, DeviceInfo, HidApi, ReportMetadata};
+
+        let collection = |path: &str, bus: Bus, pid, configuration_report: bool| DeviceInfo {
+            path: std::ffi::CString::new(path).unwrap(),
+            bus,
+            vid: 0x3151,
+            pid,
+            usage_page: 0xffff,
+            usage: 2,
+            physical_device: None,
+            interface: 2,
+            manufacturer: None,
+            product: None,
+            release: 0,
+            reports: ReportMetadata::Unavailable,
+            configuration_report,
+            keyboard: false,
+        };
+        let mut api = HidApi {
+            devices: vec![
+                collection("bt", Bus::Bluetooth, WIRED_PID, true),
+                collection("unknown", Bus::Other, RECEIVER_PID, true),
+                collection("short", Bus::Usb, WIRED_PID, false),
+            ],
+        };
+        let scan = super::inventory(&api);
+        assert!(!scan.bluetooth_keyboard);
+        assert_eq!(scan.configuration, Availability::Unavailable);
+        assert_eq!(api.bluetooth_devices().count(), 1);
+        assert!(api.open_path(c"bt").is_err());
+        assert!(api.open_path(c"unknown").is_err());
+        assert!(!super::is_nia87_configuration_candidate(
+            &api.devices[0].identity()
+        ));
+
+        api.devices[0].keyboard = true;
+        api.devices
+            .push(collection("cable", Bus::Usb, WIRED_PID, true));
+        let scan = super::inventory(&api);
+        assert!(scan.bluetooth_keyboard);
+        let selected = select_candidate(&scan.configuration, None).unwrap();
+        assert_eq!(selected.path, "cable");
+        let target = Target::from_candidate(selected).unwrap();
+        api.devices
+            .push(collection("radio", Bus::Usb, RECEIVER_PID, true));
+        let both = super::matching_candidates(&api, None);
+        assert_eq!(transport_choices(&both).unwrap().1.path, "radio");
+        assert_eq!(target.select(&both).unwrap(), *selected);
+
+        // A Bluetooth replacement at the old path must not cause fallback.
+        api.devices
+            .iter_mut()
+            .find(|d| d.path() == c"cable")
+            .unwrap()
+            .bus = Bus::Bluetooth;
+        let observed = super::matching_candidates(&api, Some("cable"));
+        assert_eq!(target.select(&observed), Err(TargetSelectionError::Missing));
+        assert!(api.open_path(c"cable").is_err());
     }
 
     #[test]

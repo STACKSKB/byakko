@@ -453,10 +453,11 @@ fn run() -> device::Result<()> {
     }
     let api = byakko_devices::hid::HidApi::new()?;
     let mut count = 0;
-    for device in api
-        .device_list()
-        .filter(|d| d.vendor_id() == 0x3151 && matches!(d.product_id(), 0x4011 | 0x4015))
-    {
+    for device in api.device_list().filter(|d| {
+        d.bus_type() == byakko_devices::hid::Bus::Usb
+            && d.vendor_id() == 0x3151
+            && matches!(d.product_id(), 0x4011 | 0x4015)
+    }) {
         count += 1;
         println!(
             "candidate {:04x}:{:04x} interface={} usage={:04x}:{:04x} release={:04x} bus={:?}",

@@ -1,8 +1,7 @@
 //! Read-only, overlapped input on the sibling vendor-event collection.
 
-use super::{Device, Preparsed, Result, attributes, capabilities, error, wide_path};
+use super::{Device, DeviceInfo, Preparsed, Result, attributes, capabilities, error, wide_path};
 use std::{
-    ffi::CStr,
     io,
     mem::size_of,
     ptr::{null, null_mut},
@@ -42,8 +41,8 @@ pub(crate) struct InputDevice {
 unsafe impl Send for InputDevice {}
 
 impl InputDevice {
-    pub(crate) fn open(path: &CStr, expected_pid: u16) -> Result<Self> {
-        let path = wide_path(path)?;
+    pub(crate) fn open(expected: &DeviceInfo) -> Result<Self> {
+        let path = wide_path(expected.path())?;
         // SAFETY: zero-terminated path and documented flags. No write access.
         let handle = unsafe {
             CreateFileW(
@@ -67,7 +66,7 @@ impl InputDevice {
         let caps = capabilities(handle)?;
         if attr.VendorID != 0x3151
             || !matches!(attr.ProductID, 0x4011 | 0x4015)
-            || attr.ProductID != expected_pid
+            || attr.ProductID != expected.pid
             || caps.UsagePage != 0xffff
             || caps.Usage != 1
             || caps.InputReportByteLength != 4
@@ -203,7 +202,7 @@ mod tests {
                 caps.NumberInputValueCaps
             );
             if info.usage_page() == 0xffff && info.usage() == 1 {
-                let mut listener = InputDevice::open(info.path(), info.product_id()).unwrap();
+                let mut listener = InputDevice::open(info).unwrap();
                 println!("verified input shape: report ID 5, 8-bit fields, count 3");
                 println!(
                     "idle read: {:?}",

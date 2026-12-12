@@ -1,6 +1,6 @@
 //! Selected-keyboard onboard notifications, received without feature polling.
 use crate::hid::{
-    self, HidApi, InputDevice,
+    self, Bus, HidApi, InputDevice,
     selection::{Identity, same_path},
 };
 use byakko_core::contract::DeviceChange;
@@ -15,7 +15,8 @@ impl Listener {
     /// Select the sibling input collection by its physical USB ancestor.
     /// Never infer a sibling path or choose an arbitrary matching keyboard.
     pub fn open(selected: &Identity) -> hid::Result<Self> {
-        if selected.vendor_id != 0x3151
+        if selected.bus != Bus::Usb
+            || selected.vendor_id != 0x3151
             || !matches!(selected.product_id, 0x4011 | 0x4015)
             || selected.usage_page != 0xffff
             || selected.usage != 2
@@ -42,7 +43,8 @@ impl Listener {
             .as_deref()
             .ok_or("Could not identify the selected keyboard's USB parent")?;
         let mut siblings = inventory.device_list().filter(|device| {
-            device.physical_device.as_deref() == Some(physical)
+            device.bus_type() == Bus::Usb
+                && device.physical_device.as_deref() == Some(physical)
                 && device.vendor_id() == selected.vendor_id
                 && device.product_id() == selected.product_id
                 && device.interface_number() == 1
@@ -56,7 +58,7 @@ impl Listener {
             return Err("This keyboard has ambiguous notification collections".into());
         }
         Ok(Self {
-            input: InputDevice::open(sibling.path(), selected.product_id)?,
+            input: InputDevice::open(sibling)?,
         })
     }
 

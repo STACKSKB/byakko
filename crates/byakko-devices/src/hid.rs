@@ -8,6 +8,9 @@ pub mod selection;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[cfg(any(windows, test))]
+#[path = "hid/windows/ancestry.rs"]
+mod ancestry;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
@@ -22,7 +25,31 @@ compile_error!("The original HID backend currently supports Windows and Linux on
 pub use backend::Device as HidDevice;
 pub(crate) use backend::InputDevice;
 
+/// The host bus is independent of any radio behind a USB receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bus {
+    Usb,
+    Bluetooth,
+    Other,
+}
+
+/// Read-only report metadata supplied by the OS. Windows exposes collection
+/// capabilities while Linux exposes the device's complete HID report map.
+pub enum ReportMetadata {
+    Descriptor(Vec<u8>),
+    Capabilities {
+        input_bytes: u16,
+        output_bytes: u16,
+        feature_bytes: u16,
+    },
+    Unavailable,
+}
+
 pub struct DeviceInfo {
+    pub(crate) bus: Bus,
+    pub(crate) reports: ReportMetadata,
+    pub(crate) keyboard: bool,
+    pub(crate) configuration_report: bool,
     pub(crate) physical_device: Option<String>,
     pub(crate) path: CString,
     pub(crate) vid: u16,
@@ -38,6 +65,7 @@ pub struct DeviceInfo {
 impl DeviceInfo {
     pub fn identity(&self) -> selection::Identity {
         selection::Identity {
+            bus: self.bus,
             path: self.path.to_string_lossy().into_owned(),
             physical_device: self.physical_device.clone(),
             vendor_id: self.vid,
@@ -75,13 +103,19 @@ impl DeviceInfo {
     pub fn release_number(&self) -> u16 {
         self.release
     }
-    pub fn bus_type(&self) -> &'static str {
-        "native HID"
+    pub fn bus_type(&self) -> Bus {
+        self.bus
+    }
+    pub fn reports(&self) -> &ReportMetadata {
+        &self.reports
+    }
+    pub fn has_keyboard_collection(&self) -> bool {
+        self.keyboard
     }
 }
 
 pub struct HidApi {
-    devices: Vec<DeviceInfo>,
+    pub(crate) devices: Vec<DeviceInfo>,
 }
 
 impl HidApi {
@@ -93,9 +127,20 @@ impl HidApi {
     pub fn device_list(&self) -> std::slice::Iter<'_, DeviceInfo> {
         self.devices.iter()
     }
+    pub fn bluetooth_devices(&self) -> impl Iterator<Item = &DeviceInfo> {
+        self.device_list()
+            .filter(|device| device.bus_type() == Bus::Bluetooth)
+    }
     /// Open only the validated Nia87 configuration collection. A generic
     /// inventory entry alone never grants feature-report access.
     pub fn open_path(&self, path: &CStr) -> Result<HidDevice> {
-        backend::open(path)
+        let mut matches = self.device_list().filter(|device| device.path() == path);
+        let device = matches
+            .next()
+            .ok_or("HID path is absent from this inventory")?;
+        if matches.next().is_some() || device.bus != Bus::Usb {
+            return Err("Nia87 configuration requires a unique USB HID path".into());
+        }
+        backend::open(device)
     }
 }

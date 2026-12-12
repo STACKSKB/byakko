@@ -1,9 +1,9 @@
 //! Bounded read-only hidraw notification reception; poll does not query firmware.
 use super::{
-    HIDIOCGRAWINFO, RawInfo, Result, descriptor_from_fd, parse_descriptor, valid_hidraw_name,
+    DeviceInfo, Result, descriptor_from_fd, parse_descriptor, valid_hidraw_name, verify_usb_node,
 };
 use std::{
-    ffi::{CStr, OsStr},
+    ffi::OsStr,
     fs::{File, OpenOptions},
     io::{self, Read},
     os::{
@@ -19,8 +19,8 @@ pub(crate) struct InputDevice {
 }
 
 impl InputDevice {
-    pub(crate) fn open(path: &CStr, expected_pid: u16) -> Result<Self> {
-        let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+    pub(crate) fn open(expected: &DeviceInfo) -> Result<Self> {
+        let path = Path::new(OsStr::from_bytes(expected.path().to_bytes()));
         if path.parent() != Some(Path::new("/dev"))
             || !path
                 .file_name()
@@ -33,19 +33,11 @@ impl InputDevice {
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path)?;
-        let mut info = RawInfo::default();
-        // SAFETY: writable UAPI structure, used only during the ioctl.
-        if unsafe { libc::ioctl(file.as_raw_fd(), HIDIOCGRAWINFO, &mut info) } < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
+        verify_usb_node(&file, expected, path)?;
         let descriptor = descriptor_from_fd(file.as_raw_fd())?;
         let parsed =
             parse_descriptor(&descriptor).ok_or("Malformed notification HID descriptor")?;
-        if info.vendor as u16 != 0x3151
-            || !matches!(info.product as u16, 0x4011 | 0x4015)
-            || info.product as u16 != expected_pid
-            || !parsed.notification_input_valid
-        {
+        if !parsed.notification_input_valid {
             return Err(
                 "Notification node is not the Nia87 report-ID-5 vendor input collection".into(),
             );

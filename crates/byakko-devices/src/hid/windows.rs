@@ -29,7 +29,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::core::GUID;
 
-use super::{DeviceInfo, Result};
+use super::{Bus, DeviceInfo, ReportMetadata, Result, ancestry};
 
 const HOST_REPORT_LEN: usize = 65;
 
@@ -207,27 +207,24 @@ fn interface_path(set: HDEVINFO, interface: &SP_DEVICE_INTERFACE_DATA) -> Result
     Ok((CString::new(text)?, info.DevInst))
 }
 
-/// The USB composite device, rather than its interface or HID collection.
-fn physical_device(mut node: u32) -> Option<String> {
-    for _ in 0..32 {
+fn transport(node: u32) -> (Bus, Option<String>) {
+    let mut next = Some(node);
+    let ids = std::iter::from_fn(|| {
+        let node = next.take()?;
         let mut id = [0u16; 512];
         // SAFETY: node comes from SetupAPI and id is a writable bounded buffer.
         if unsafe { CM_Get_Device_IDW(node, id.as_mut_ptr(), id.len() as u32, 0) } != CR_SUCCESS {
             return None;
         }
         let end = id.iter().position(|unit| *unit == 0)?;
-        let id = String::from_utf16(&id[..end]).ok()?.to_ascii_uppercase();
-        if id.starts_with("USB\\VID_") && !id.split('\\').nth(1)?.contains("&MI_") {
-            return Some(id);
-        }
         let mut parent = 0;
         // SAFETY: parent is writable and node is a valid device instance.
-        if unsafe { CM_Get_Parent(&mut parent, node, 0) } != CR_SUCCESS {
-            return None;
+        if unsafe { CM_Get_Parent(&mut parent, node, 0) } == CR_SUCCESS {
+            next = Some(parent);
         }
-        node = parent;
-    }
-    None
+        String::from_utf16(&id[..end]).ok()
+    });
+    ancestry::transport(ids.take(32))
 }
 
 pub fn enumerate() -> Result<Vec<DeviceInfo>> {
@@ -271,11 +268,12 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>> {
             Ok(path) => path,
             Err(_) => continue,
         };
+        let (bus, physical_device) = transport(node);
         let lower = path.to_string_lossy().to_ascii_lowercase();
         let device = match open_handle(&path, 0) {
             Ok(device) => device,
             Err(error) => {
-                if nia_path(&lower) {
+                if bus == Bus::Usb && nia_path(&lower) {
                     target_error.get_or_insert_with(|| error.to_string());
                 }
                 continue;
@@ -284,7 +282,7 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>> {
         let attr = match attributes(device.handle) {
             Ok(attr) => attr,
             Err(error) => {
-                if nia_path(&lower) {
+                if bus == Bus::Usb && nia_path(&lower) {
                     target_error.get_or_insert_with(|| error.to_string());
                 }
                 continue;
@@ -293,18 +291,33 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>> {
         let caps = match capabilities(device.handle) {
             Ok(caps) => caps,
             Err(error) => {
-                if attr.VendorID == 0x3151 && matches!(attr.ProductID, 0x4011 | 0x4015) {
+                if bus == Bus::Usb
+                    && attr.VendorID == 0x3151
+                    && matches!(attr.ProductID, 0x4011 | 0x4015)
+                {
                     target_error.get_or_insert_with(|| error.to_string());
                 }
                 continue;
             }
         };
         found.push(DeviceInfo {
-            physical_device: physical_device(node),
+            bus,
+            physical_device,
+            keyboard: (caps.UsagePage, caps.Usage) == (1, 6),
+            configuration_report: caps.FeatureReportByteLength as usize == HOST_REPORT_LEN,
+            reports: ReportMetadata::Capabilities {
+                input_bytes: caps.InputReportByteLength,
+                output_bytes: caps.OutputReportByteLength,
+                feature_bytes: caps.FeatureReportByteLength,
+            },
             path,
             vid: attr.VendorID,
             pid: attr.ProductID,
-            interface: interface_number(&lower),
+            interface: if bus == Bus::Usb {
+                interface_number(&lower)
+            } else {
+                -1
+            },
             usage_page: caps.UsagePage,
             usage: caps.Usage,
             // Descriptive USB strings are optional and can block a live HID
@@ -317,7 +330,9 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>> {
     }
     if let Some(error) = target_error
         && !found.iter().any(|device| {
-            device.vid == 0x3151
+            device.bus == Bus::Usb
+                && device.configuration_report
+                && device.vid == 0x3151
                 && matches!(device.pid, 0x4011 | 0x4015)
                 && device.usage_page == 0xffff
                 && device.usage == 2
@@ -328,11 +343,12 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>> {
     Ok(found)
 }
 
-pub fn open(path: &CStr) -> Result<Device> {
-    let mut device = open_handle(path, GENERIC_READ | GENERIC_WRITE)?;
+pub fn open(expected: &DeviceInfo) -> Result<Device> {
+    let mut device = open_handle(expected.path(), GENERIC_READ | GENERIC_WRITE)?;
     let attr = attributes(device.handle)?;
     let caps = capabilities(device.handle)?;
     if attr.VendorID != 0x3151
+        || attr.ProductID != expected.pid
         || !matches!(attr.ProductID, 0x4011 | 0x4015)
         || caps.UsagePage != 0xffff
         || caps.Usage != 2

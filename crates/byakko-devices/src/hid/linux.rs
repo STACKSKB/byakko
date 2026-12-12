@@ -4,14 +4,14 @@
 //! documentation. This is an independent implementation, not vendor code.
 
 use std::{
-    ffi::{CStr, CString, OsStr},
+    ffi::{CString, OsStr},
     fs::{self, File, OpenOptions},
     io,
     os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
 };
 
-use super::{DeviceInfo, Result};
+use super::{Bus, DeviceInfo, ReportMetadata, Result};
 
 const MAX_DESCRIPTOR: usize = 4096;
 const HOST_REPORT_LEN: usize = 65;
@@ -123,8 +123,48 @@ fn normalize_unnumbered_feature_reply(
     Ok(HOST_REPORT_LEN)
 }
 
-pub fn open(path: &CStr) -> Result<Device> {
-    let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+// Linux input.h bus numbers, shared by HID_ID and HIDIOCGRAWINFO.
+fn bus_type(number: u32) -> Bus {
+    match number {
+        0x03 => Bus::Usb,
+        0x05 => Bus::Bluetooth,
+        _ => Bus::Other,
+    }
+}
+
+fn verify_usb_node(file: &File, expected: &DeviceInfo, path: &Path) -> Result<()> {
+    let mut info = RawInfo::default();
+    // SAFETY: RawInfo has the UAPI layout and is writable during the ioctl.
+    if unsafe { libc::ioctl(file.as_raw_fd(), HIDIOCGRAWINFO, &mut info) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if !info.matches_usb(expected) {
+        return Err("Opened HID node does not match the selected USB keyboard".into());
+    }
+    // A hidraw number can be reused between inventory and open.
+    if let Some(parent) = &expected.physical_device {
+        let node = path.file_name().ok_or("Missing hidraw node name")?;
+        let actual = fs::canonicalize(Path::new(HIDRAW_CLASS).join(node).join("device"))?;
+        if usb_device(&actual) != Some(Path::new(parent)) {
+            return Err("The selected keyboard's USB parent changed".into());
+        }
+    }
+    Ok(())
+}
+
+impl RawInfo {
+    fn matches_usb(&self, expected: &DeviceInfo) -> bool {
+        expected.bus == Bus::Usb
+            && bus_type(self.bus_type) == Bus::Usb
+            && self.vendor as u16 == expected.vid
+            && self.product as u16 == expected.pid
+            && expected.vid == 0x3151
+            && matches!(expected.pid, 0x4011 | 0x4015)
+    }
+}
+
+pub fn open(expected: &DeviceInfo) -> Result<Device> {
+    let path = Path::new(OsStr::from_bytes(expected.path().to_bytes()));
     if path.parent() != Some(Path::new("/dev"))
         || !path
             .file_name()
@@ -134,33 +174,28 @@ pub fn open(path: &CStr) -> Result<Device> {
         return Err("path must be a /dev/hidrawN node".into());
     }
     let file = OpenOptions::new().read(true).write(true).open(path)?;
-    let mut info = RawInfo::default();
-    // SAFETY: RawInfo has the UAPI struct layout and is writable for the
-    // duration of the synchronous ioctl.
-    let status = unsafe { libc::ioctl(file.as_raw_fd(), HIDIOCGRAWINFO, &mut info) };
-    if status < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    if info.vendor as u16 != 0x3151 || !matches!(info.product as u16, 0x4011 | 0x4015) {
-        return Err("hidraw node is not a supported Nia87 VID/PID".into());
-    }
+    verify_usb_node(&file, expected, path)?;
     let descriptor = descriptor_from_fd(file.as_raw_fd())?;
     let parsed = parse_descriptor(&descriptor).ok_or("Malformed HID report descriptor")?;
     if !parsed.target {
         return Err("hidraw node lacks the Nia87 vendor application collection".into());
     }
-    if parsed.target_feature_count != 1 || !parsed.target_feature_shape_valid {
+    if !parsed.configuration_report() {
         return Err("Nia87 collection must have one unnumbered 64-byte feature report".into());
     }
     Ok(Device {
         file,
-        product_id: info.product as u16,
+        product_id: expected.pid,
     })
 }
 
 pub fn enumerate() -> Result<Vec<DeviceInfo>> {
+    enumerate_in(Path::new(HIDRAW_CLASS))
+}
+
+fn enumerate_in(class: &Path) -> Result<Vec<DeviceInfo>> {
     let mut found = Vec::new();
-    for entry in fs::read_dir(HIDRAW_CLASS)? {
+    for entry in fs::read_dir(class)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -170,32 +205,49 @@ pub fn enumerate() -> Result<Vec<DeviceInfo>> {
             continue;
         }
         let sys_device = entry.path().join("device");
-        let Some((vid, pid)) = fs::read_to_string(sys_device.join("uevent"))
-            .ok()
-            .and_then(|text| hid_id(&text))
-        else {
+        let Ok(uevent) = fs::read_to_string(sys_device.join("uevent")) else {
             continue;
         };
-        let parsed = fs::read(sys_device.join("report_descriptor"))
+        let Some((bus, vid, pid)) = hid_id(&uevent) else {
+            continue;
+        };
+        let descriptor = fs::read(sys_device.join("report_descriptor"))
             .ok()
-            .filter(|descriptor| !descriptor.is_empty() && descriptor.len() <= MAX_DESCRIPTOR)
-            .and_then(|descriptor| parse_descriptor(&descriptor));
-        let canonical = fs::canonicalize(&sys_device).unwrap_or(sys_device.clone());
-        let interface = ancestor_hex(&canonical, "bInterfaceNumber").map_or(-1, i32::from);
-        let release = ancestor_hex(&canonical, "bcdDevice").unwrap_or(0);
-        let manufacturer = ancestor_string(&canonical, "manufacturer");
-        let product = ancestor_string(&canonical, "product").or_else(|| {
-            fs::read_to_string(sys_device.join("uevent"))
-                .ok()
-                .and_then(|text| {
-                    text.lines()
-                        .find_map(|line| line.strip_prefix("HID_NAME=").map(str::to_owned))
-                })
-        });
+            .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_DESCRIPTOR);
+        let parsed = descriptor.as_deref().and_then(parse_descriptor);
+        // A Bluetooth radio may itself be USB. Its interface, strings and
+        // physical parent describe the radio, not the remote keyboard.
+        let usb = (bus == Bus::Usb).then(|| fs::canonicalize(&sys_device).unwrap_or(sys_device));
+        let interface = usb
+            .as_ref()
+            .and_then(|path| ancestor_hex(path, "bInterfaceNumber"))
+            .map_or(-1, i32::from);
+        let release = usb
+            .as_ref()
+            .and_then(|path| ancestor_hex(path, "bcdDevice"))
+            .unwrap_or(0);
+        let manufacturer = usb
+            .as_ref()
+            .and_then(|path| ancestor_string(path, "manufacturer"));
+        let product = usb
+            .as_ref()
+            .and_then(|path| ancestor_string(path, "product"))
+            .or_else(|| {
+                uevent
+                    .lines()
+                    .find_map(|line| line.strip_prefix("HID_NAME=").map(str::to_owned))
+            });
         let dev_path = PathBuf::from("/dev").join(name);
         let path = CString::new(dev_path.as_os_str().as_bytes())?;
         found.push(DeviceInfo {
-            physical_device: usb_device(&canonical).map(|path| path.to_string_lossy().into_owned()),
+            bus,
+            keyboard: parsed.is_some_and(|info| info.keyboard),
+            configuration_report: parsed.is_some_and(|info| info.configuration_report()),
+            reports: descriptor.map_or(ReportMetadata::Unavailable, ReportMetadata::Descriptor),
+            physical_device: usb
+                .as_deref()
+                .and_then(usb_device)
+                .map(|path| path.to_string_lossy().into_owned()),
             path,
             vid,
             pid,
@@ -227,18 +279,22 @@ fn valid_hidraw_name(name: &str) -> bool {
     })
 }
 
-fn hid_id(uevent: &str) -> Option<(u16, u16)> {
+fn hid_id(uevent: &str) -> Option<(Bus, u16, u16)> {
     let id = uevent
         .lines()
         .find_map(|line| line.strip_prefix("HID_ID="))?;
     let mut parts = id.split(':');
-    let _bus = parts.next()?;
+    let bus = u16::from_str_radix(parts.next()?, 16).ok()?;
     let vendor = u32::from_str_radix(parts.next()?, 16).ok()?;
     let product = u32::from_str_radix(parts.next()?, 16).ok()?;
     if parts.next().is_some() {
         return None;
     }
-    Some((u16::try_from(vendor).ok()?, u16::try_from(product).ok()?))
+    Some((
+        bus_type(bus.into()),
+        u16::try_from(vendor).ok()?,
+        u16::try_from(product).ok()?,
+    ))
 }
 
 fn ancestor_string(path: &Path, name: &str) -> Option<String> {
@@ -291,11 +347,18 @@ fn descriptor_from_fd(fd: libc::c_int) -> Result<Vec<u8>> {
 
 #[derive(Clone, Copy, Debug)]
 struct DescriptorInfo {
+    keyboard: bool,
     notification_input_valid: bool,
     target: bool,
     target_feature_shape_valid: bool,
     target_feature_count: usize,
     application_usage: Option<(u16, u16)>,
+}
+
+impl DescriptorInfo {
+    fn configuration_report(self) -> bool {
+        self.target && self.target_feature_count == 1 && self.target_feature_shape_valid
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -315,6 +378,7 @@ fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
     let mut local_usage = None;
     let mut local_minimum = None;
     let mut depth = 0usize;
+    let mut keyboard = false;
     let mut target = false;
     let mut target_collection_depth = None;
     let mut notification_collection_depth = None;
@@ -384,6 +448,7 @@ fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
                 {
                     let page = (usage >> 16) as u16;
                     let usage = usage as u16;
+                    keyboard |= (page, usage) == (1, 6);
                     if page == 0xffff && usage == 2 {
                         target = true;
                         target_collection_depth = Some(depth + 1);
@@ -447,6 +512,7 @@ fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
         }
     }
     (depth == 0 && global_stack.is_empty()).then_some(DescriptorInfo {
+        keyboard,
         notification_input_valid: notification_input_valid && notification_input_count == 1,
         target,
         target_feature_shape_valid,
@@ -634,10 +700,74 @@ mod tests {
     fn parses_sysfs_identity_and_device_node_names() {
         assert_eq!(
             hid_id("HID_ID=0003:00003151:00004015\n"),
-            Some((0x3151, 0x4015))
+            Some((Bus::Usb, 0x3151, 0x4015))
         );
+        assert_eq!(
+            hid_id("HID_ID=0005:00003151:00004015\n"),
+            Some((Bus::Bluetooth, 0x3151, 0x4015))
+        );
+        assert_eq!(
+            hid_id("HID_ID=0006:00003151:00004015\n"),
+            Some((Bus::Other, 0x3151, 0x4015))
+        );
+        assert!(hid_id("HID_ID=bad-bus:00003151:00004015").is_none());
+        assert!(hid_id("HID_ID=0003:00003151:00004015:extra").is_none());
         assert!(valid_hidraw_name("hidraw17"));
         assert!(!valid_hidraw_name("hidraw"));
         assert!(!valid_hidraw_name("hidraw2-other"));
+    }
+
+    #[test]
+    fn bluetooth_keyboard_does_not_inherit_usb_radio_metadata() {
+        let root = std::env::temp_dir().join(format!("byakko-hid-bus-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let device = root.join("hidraw7/device");
+        fs::create_dir_all(&device).unwrap();
+        for (key, value) in [
+            ("bInterfaceNumber", "02"),
+            ("idVendor", "1234"),
+            ("idProduct", "5678"),
+            ("product", "USB radio"),
+            ("manufacturer", "Radio maker"),
+            ("bcdDevice", "1234"),
+        ] {
+            fs::write(root.join(key), value).unwrap();
+        }
+        fs::write(
+            device.join("uevent"),
+            "HID_ID=0005:00003151:00004015\nHID_NAME=Keyboard\n",
+        )
+        .unwrap();
+        // A single Linux HID node can carry both a keyboard and a vendor collection.
+        let map = [
+            0x05, 1, 0x09, 6, 0xa1, 1, 0xc0, 0x06, 0xff, 0xff, 0x09, 2, 0xa1, 1, 0x75, 8, 0x95, 64,
+            0xb1, 2, 0xc0,
+        ];
+        fs::write(device.join("report_descriptor"), map).unwrap();
+        let mut devices = enumerate_in(&root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(devices.len(), 1);
+        let mut info = devices.pop().unwrap();
+        assert_eq!(info.bus_type(), Bus::Bluetooth);
+        assert!(info.has_keyboard_collection());
+        assert_eq!((info.usage_page(), info.usage()), (0xffff, 2));
+        assert_eq!(info.product_string(), Some("Keyboard"));
+        assert_eq!(info.manufacturer_string(), None);
+        assert_eq!(info.interface_number(), -1);
+        assert_eq!(info.release_number(), 0);
+        assert_eq!(info.physical_device, None);
+        assert!(matches!(info.reports(), ReportMetadata::Descriptor(bytes) if bytes == &map));
+
+        let mut opened = RawInfo {
+            bus_type: 5,
+            vendor: 0x3151,
+            product: 0x4015,
+        };
+        assert!(!opened.matches_usb(&info));
+        // The path and VID/PID still match, but the opened fd changed buses.
+        info.bus = Bus::Usb;
+        assert!(!opened.matches_usb(&info));
+        opened.bus_type = 3;
+        assert!(opened.matches_usb(&info));
     }
 }

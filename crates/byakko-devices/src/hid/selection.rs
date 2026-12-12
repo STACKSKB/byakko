@@ -1,5 +1,6 @@
 //! Backend-neutral HID collection identity and exact selection rules.
 
+use super::Bus;
 use std::fmt;
 
 /// Windows HID paths are case-insensitive. Exact identity still uses the
@@ -14,6 +15,7 @@ pub(crate) fn same_path(left: &str, right: &str) -> bool {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Identity {
+    pub bus: Bus,
     pub path: String,
     /// OS USB parent identifier, when available from the collection inventory.
     pub physical_device: Option<String>,
@@ -28,8 +30,14 @@ impl Identity {
     /// Stable discovery token for the same collection fields used by exact selection.
     /// Display strings are deliberately absent because they can vary by OS locale.
     pub fn discovery_id(&self) -> String {
+        // Keep the established USB discovery tokens stable.
+        let prefix = match self.bus {
+            Bus::Usb => "",
+            Bus::Bluetooth => "bluetooth|",
+            Bus::Other => "other|",
+        };
         let mut id = format!(
-            "{}|{:04x}:{:04x}:{}:{:04x}:{:04x}",
+            "{prefix}{}|{:04x}:{:04x}:{}:{:04x}:{:04x}",
             self.path, self.vendor_id, self.product_id, self.interface, self.usage_page, self.usage
         );
         if let Some(parent) = &self.physical_device {
@@ -122,6 +130,7 @@ mod tests {
 
     fn identity(path: &str) -> Identity {
         Identity {
+            bus: super::Bus::Usb,
             path: path.into(),
             physical_device: None,
             vendor_id: 1,
@@ -176,7 +185,8 @@ mod tests {
     #[test]
     fn discovery_id_changes_with_every_selected_identity_field() {
         let original = identity("path-a");
-        let changes: [fn(&mut Identity); 7] = [
+        let changes: [fn(&mut Identity); 8] = [
+            |id| id.bus = super::Bus::Bluetooth,
             |id| id.path = "path-b".into(),
             |id| id.physical_device = Some("usb-parent".into()),
             |id| id.vendor_id += 1,
