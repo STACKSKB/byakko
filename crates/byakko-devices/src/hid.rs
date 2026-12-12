@@ -23,12 +23,12 @@ use linux as backend;
 compile_error!("The original HID backend currently supports Windows and Linux only");
 
 pub use backend::Device as HidDevice;
-pub(crate) use backend::InputDevice;
+pub(crate) use backend::{BluetoothDevice, InputDevice};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::descriptor_has_nia87_bluetooth_collection;
 
 /// The host bus is independent of any radio behind a USB receiver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Bus {
     Usb,
     Bluetooth,
@@ -132,6 +132,16 @@ impl HidApi {
     pub fn bluetooth_devices(&self) -> impl Iterator<Item = &DeviceInfo> {
         self.device_list()
             .filter(|device| device.bus_type() == Bus::Bluetooth)
+    }
+    pub(crate) fn open_bluetooth_path(&self, path: &CStr) -> Result<BluetoothDevice> {
+        let mut matches = self.device_list().filter(|device| device.path() == path);
+        let device = matches
+            .next()
+            .ok_or("Bluetooth HID path is absent from this inventory")?;
+        if matches.next().is_some() || device.bus != Bus::Bluetooth {
+            return Err("Nia87 Bluetooth requires a unique Bluetooth HID path".into());
+        }
+        backend::open_bluetooth(device)
     }
     /// Open only the validated Nia87 configuration collection. A generic
     /// inventory entry alone never grants feature-report access.

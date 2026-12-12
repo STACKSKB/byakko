@@ -86,21 +86,25 @@ fn reconnect_and_menu_stay_visible_at_opposite_sides_of_the_header() {
 }
 
 pub(super) fn click_text(app: &App, label: &str) -> Vec<Message> {
-    let texts = rendered_bounds(app, 1360.0);
+    click_text_at_width(app, label, 1360.0)
+}
+
+pub(super) fn click_text_at_width(app: &App, label: &str, width: f32) -> Vec<Message> {
+    let texts = rendered_bounds(app, width);
     let bounds = texts
         .0
         .iter()
         .find(|(text, _)| text == label)
         .unwrap_or_else(|| panic!("{label:?} absent from rendered view"))
         .1;
-    click_at(app, bounds.center())
+    click_at(app, bounds.center(), width)
 }
 
-fn click_at(app: &App, point: Point) -> Vec<Message> {
+fn click_at(app: &App, point: Point, width: f32) -> Vec<Message> {
     let mut element = app.view();
     let renderer = iced::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0));
     let mut tree = Tree::new(&element);
-    let viewport = Rectangle::with_size(Size::new(1360.0, 900.0));
+    let viewport = Rectangle::with_size(Size::new(width, 900.0));
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
@@ -137,13 +141,16 @@ fn receiver_permission_review_dismisses_without_granting_access() {
         assert_eq!(messages.len(), 1);
         let _ = app.update(messages.into_iter().next().unwrap());
     }
-    assert_eq!(app.keyboard_access, KeyboardAccess::ConfirmReceiver);
+    assert_eq!(
+        app.keyboard_access,
+        KeyboardAccess::Confirm(AccessRule::Receiver)
+    );
     assert!(
         rendered_text(&app)
             .iter()
             .any(|text| text.contains("key and pointer reports"))
     );
-    let messages = click_at(&app, Point::new(15.0, 450.0));
+    let messages = click_at(&app, Point::new(15.0, 450.0), 1360.0);
     assert!(matches!(messages.as_slice(), [Message::DismissMenu]));
     let _ = app.update(Message::DismissMenu);
     assert!(!app.menu_open);

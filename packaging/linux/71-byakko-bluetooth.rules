@@ -1,0 +1,6 @@
+# Optional active-seat access to the entire combined Bluetooth keyboard,
+# pointer and vendor node. Never installed by the USB access helper.
+ACTION!="add|change", GOTO="byakko_bluetooth_end"
+SUBSYSTEM!="hidraw", GOTO="byakko_bluetooth_end"
+KERNELS=="0005:3151:4013.*", PROGRAM=="/usr/bin/sha256sum /sys/class/hidraw/%k/device/report_descriptor", RESULT=="9100a1826786ebf4a4ece7f6599dd80aed9e3bad25340e1ebfd9e1be76475ca6 *", TAG+="uaccess"
+LABEL="byakko_bluetooth_end"

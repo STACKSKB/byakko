@@ -4,7 +4,7 @@ use byakko_core::{
     contract::Command,
     session::{Outcome, Session},
 };
-use byakko_devices::{Executor, Retirement};
+use byakko_devices::{Executor, Retirement, hid::Bus};
 use std::{
     sync::Arc,
     thread::{self, JoinHandle},
@@ -34,7 +34,7 @@ pub struct Connection {
     retiring: Option<Retirement>,
     attachment: Attachment,
     // The pin outlives the worker. Only a deliberate choice can replace it.
-    selected: Option<String>,
+    selected: Option<Endpoint>,
     presence: Availability,
     discovery: Option<Discovery>,
     scan_requested: bool,
@@ -63,7 +63,11 @@ impl Connection {
         &self.presence
     }
     pub fn selected(&self) -> Option<&str> {
-        self.selected.as_deref()
+        self.selected.as_ref().map(|endpoint| endpoint.id.as_str())
+    }
+    #[cfg(target_os = "linux")]
+    pub fn selected_bus(&self) -> Option<Bus> {
+        self.selected.as_ref().map(|endpoint| endpoint.bus)
     }
     pub fn executor(&self) -> Option<&Executor> {
         self.worker.as_ref()
@@ -114,10 +118,10 @@ impl Connection {
         }
         if self.selected.is_none() {
             match &self.presence {
-                Availability::Choices { .. } => {
-                    return Err("Choose Wired USB or 2.4 GHz receiver to read the keyboard.".into());
+                Availability::Choices(_) => {
+                    return Err("Choose a connection to read the keyboard.".into());
                 }
-                Availability::Ready(endpoint) => self.selected = Some(endpoint.id.clone()),
+                Availability::Ready(endpoint) => self.selected = Some(endpoint.clone()),
                 _ => {}
             }
         }
@@ -127,9 +131,9 @@ impl Connection {
     }
     /// Start a read-only connection to the exact endpoint named by the control.
     pub fn choose(&mut self, session: &mut Session, id: &str) -> Result<Option<Command>, String> {
-        if !self.presence.contains(id) {
+        let Some(endpoint) = self.presence.endpoint(id).cloned() else {
             return Err("This keyboard connection is no longer available.".into());
-        }
+        };
         if self.settling() {
             return Err("Wait for the previous keyboard operation to finish.".into());
         }
@@ -138,7 +142,7 @@ impl Connection {
         if switching {
             session.reset_target()?;
         }
-        self.selected = Some(id.to_owned());
+        self.selected = Some(endpoint);
         self.attachment = Attachment::Queued;
         self.poll(session)
     }
@@ -156,7 +160,7 @@ impl Connection {
             Attachment::Idle => Attachment::Idle,
             Attachment::Queued => {
                 let attach = Arc::clone(&self.attach);
-                let expected = self.selected.clone();
+                let expected = self.selected().map(str::to_owned);
                 let worker = thread::Builder::new()
                     .name("keyboard-attachment".into())
                     .spawn(move || attach(expected.as_deref()))
@@ -184,15 +188,20 @@ impl Connection {
             return Err("The discovered keyboard changed before attachment".into());
         }
         worker.set_generation(session.connect()?);
-        if !self.presence.contains(&id) {
+        let endpoint = if let Some(endpoint) = self.presence.endpoint(&id) {
+            endpoint.clone()
+        } else {
             // Manual read before the first scan, or a pin that returned between scans.
-            self.presence = Availability::Ready(Endpoint {
-                id: id.clone(),
+            let endpoint = self.selected.clone().unwrap_or(Endpoint {
+                id,
                 label: "Keyboard",
+                bus: Bus::Other,
             });
+            self.presence = Availability::Ready(endpoint.clone());
             self.request_scan();
-        }
-        self.selected = Some(id);
+            endpoint
+        };
+        self.selected = Some(endpoint);
         self.worker = Some(worker);
         self.refresh = Refresh::Reading;
         session.read()
@@ -221,14 +230,15 @@ impl Connection {
         observed: Availability,
     ) -> Result<Option<Command>, String> {
         self.presence = observed;
-        let available = match (&self.selected, &self.presence) {
-            (Some(id), presence) => presence.contains(id),
-            (None, Availability::Ready(endpoint)) => {
-                self.selected = Some(endpoint.id.clone());
-                true
-            }
-            _ => false,
+        let endpoint = match (self.selected(), &self.presence) {
+            (Some(id), presence) => presence.endpoint(id),
+            (None, Availability::Ready(endpoint)) => Some(endpoint),
+            _ => None,
         };
+        let available = endpoint.is_some();
+        if let Some(endpoint) = endpoint {
+            self.selected = Some(endpoint.clone());
+        }
         if self.worker.is_some() {
             if !available {
                 self.retire(session)?;
@@ -355,16 +365,18 @@ mod tests {
     #[test]
     fn offline_receiver_stays_pinned_with_wired_present_and_manual_read_retries_it() {
         let (mut link, mut session, attachments) = fixture();
-        let both = Availability::Choices {
-            wired: Endpoint {
+        let both = Availability::Choices(vec![
+            Endpoint {
                 id: "wired".into(),
                 label: "Wired USB",
+                bus: Bus::Usb,
             },
-            receiver: Endpoint {
+            Endpoint {
                 id: "receiver".into(),
                 label: "2.4 GHz receiver",
+                bus: Bus::Usb,
             },
-        };
+        ]);
         assert!(link.observe(&mut session, both.clone()).unwrap().is_none());
         assert!(link.choose(&mut session, "receiver").unwrap().is_none());
         let command = wait_for_read(&mut link, &mut session);
@@ -386,6 +398,7 @@ mod tests {
         let ready = Availability::Ready(Endpoint {
             id: "receiver".into(),
             label: "2.4 GHz receiver",
+            bus: Bus::Usb,
         });
         assert!(link.observe(&mut session, ready.clone()).unwrap().is_none());
         let command = wait_for_read(&mut link, &mut session);
@@ -416,11 +429,11 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let count = attempts.clone();
         let mut link = Connection::new(Box::new(move |expected| {
-            assert_eq!(expected, Some("receiver"));
+            assert_eq!(expected, Some("bluetooth"));
             let id = if count.fetch_add(1, Ordering::SeqCst) == 0 {
                 "wired"
             } else {
-                "receiver"
+                "bluetooth"
             };
             let worker = Executor::spawn(memory::demo()?, PathBuf::new())
                 .map_err(|error| error.to_string())?;
@@ -428,8 +441,9 @@ mod tests {
         }));
         let mut session = memory::demo().unwrap().session().unwrap();
         let ready = Availability::Ready(Endpoint {
-            id: "receiver".into(),
-            label: "2.4 GHz receiver",
+            id: "bluetooth".into(),
+            label: "Bluetooth",
+            bus: Bus::Bluetooth,
         });
         assert!(link.observe(&mut session, ready).unwrap().is_none());
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -444,7 +458,7 @@ mod tests {
             assert!(Instant::now() < deadline, "attachment did not settle");
             thread::yield_now();
         }
-        assert_eq!(link.selected(), Some("receiver"));
+        assert_eq!(link.selected(), Some("bluetooth"));
         assert!(link.executor().is_none());
         assert!(!session.busy());
         assert!(link.read(&mut session).unwrap().is_none());

@@ -1,11 +1,12 @@
-use super::notifications::{click_text, rendered_text};
+use super::notifications::{click_text, click_text_at_width, rendered_bounds, rendered_text};
 use super::*;
 
 fn choices() -> Availability {
-    Availability::Choices {
-        wired: test_endpoint("wired"),
-        receiver: test_endpoint("receiver"),
-    }
+    endpoints(&["wired", "receiver"])
+}
+
+fn endpoints(ids: &[&str]) -> Availability {
+    Availability::Choices(ids.iter().map(|id| test_endpoint(id)).collect())
 }
 
 #[test]
@@ -143,10 +144,15 @@ fn a_failed_reconnect_resumes_close_and_confirms_discard_only_when_dirty() {
 }
 
 #[test]
-fn dual_transport_startup_requires_a_choice_and_pins_either_endpoint() {
-    for id in ["wired", "receiver"] {
+fn multiple_transports_require_a_choice_and_pin_the_clicked_endpoint() {
+    for (ids, id, width) in [
+        (&["wired", "receiver"][..], "wired", 1360.0),
+        (&["receiver", "bluetooth"][..], "receiver", 1360.0),
+        (&["wired", "bluetooth"][..], "bluetooth", 360.0),
+        (&["wired", "receiver", "bluetooth"][..], "bluetooth", 360.0),
+    ] {
         let mut h = DiscoveryApp::new(false);
-        h.observe(choices());
+        h.observe(endpoints(ids));
         assert_eq!(h.app.link.selected(), None);
         assert!(h.attachments.lock().unwrap().is_empty());
 
@@ -155,7 +161,7 @@ fn dual_transport_startup_requires_a_choice_and_pins_either_endpoint() {
         assert!(h.attachments.lock().unwrap().is_empty());
 
         let label = test_endpoint(id).label;
-        let messages = click_text(&h.app, label);
+        let messages = click_text_at_width(&h.app, label, width);
         assert!(matches!(messages.as_slice(), [Message::ChooseTransport(chosen)] if chosen == id));
         for message in messages {
             let _ = h.app.update(message);
@@ -166,16 +172,26 @@ fn dual_transport_startup_requires_a_choice_and_pins_either_endpoint() {
         assert_eq!(*h.attachments.lock().unwrap(), [Some(id.into())]);
         assert!(h.writes.lock().unwrap().is_empty());
         assert!(rendered_text(&h.app).contains(&format!("{label} (selected)")));
+        let bounds = rendered_bounds(&h.app, width).0;
+        for id in ids {
+            let label = test_endpoint(id).label;
+            assert!(bounds.iter().any(|(text, bounds)| {
+                (text == label || text == &format!("{label} (selected)"))
+                    && bounds.x >= 0.0
+                    && bounds.x + bounds.width <= width
+            }));
+        }
     }
 }
 
 #[test]
 fn manual_inventory_refresh_finds_an_alternative_without_reattaching() {
     let mut h = DiscoveryApp::new(false);
-    h.observe(ready("wired"));
+    h.observe(ready("bluetooth"));
     let generation = h.app.session.connection().clone();
 
-    *h.presence.lock().unwrap() = choices();
+    let all = endpoints(&["wired", "receiver", "bluetooth"]);
+    *h.presence.lock().unwrap() = all.clone();
     for m in click_text(&h.app, "⚙") {
         let _ = h.app.update(m);
     }
@@ -184,12 +200,33 @@ fn manual_inventory_refresh_finds_an_alternative_without_reattaching() {
     for message in messages {
         let _ = h.app.update(message);
     }
-    h.wait_for(|app| app.link.presence() == &choices() && !app.link.scan_requested());
+    h.wait_for(|app| app.link.presence() == &all && !app.link.scan_requested());
 
-    assert_eq!(h.app.link.selected(), Some("wired"));
+    assert_eq!(h.app.link.selected(), Some("bluetooth"));
     assert_eq!(h.app.session.connection(), &generation);
+    assert_eq!(*h.attachments.lock().unwrap(), [Some("bluetooth".into())]);
+    assert_eq!(h.reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_disappeared_bluetooth_choice_cannot_override_the_pinned_endpoint() {
+    let mut h = DiscoveryApp::new(false);
+    h.observe(ready("wired"));
+    h.observe(endpoints(&["wired", "receiver", "bluetooth"]));
+    let messages = click_text(&h.app, "Bluetooth");
+    assert!(
+        matches!(messages.as_slice(), [Message::ChooseTransport(chosen)] if chosen == "bluetooth")
+    );
+
+    h.observe(choices());
+    for message in messages {
+        let _ = h.app.update(message);
+    }
+    drain(&mut h.app);
+    assert_eq!(h.app.link.selected(), Some("wired"));
     assert_eq!(*h.attachments.lock().unwrap(), [Some("wired".into())]);
     assert_eq!(h.reads.load(Ordering::SeqCst), 1);
+    assert!(h.writes.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -235,23 +272,43 @@ fn a_transport_choice_waits_for_a_submitted_write() {
 #[test]
 fn switching_after_loss_requires_confirmation_and_disposes_of_the_old_draft() {
     let mut h = DiscoveryApp::new(false);
-    h.observe(ready("wired"));
+    h.observe(ready("bluetooth"));
     let generation = h.app.session.connection().clone();
     edit(&mut h.app);
     h.observe(ready("receiver"));
     assert_eq!(h.app.session.connection(), &Connection::Disconnected);
-    assert_eq!(h.app.link.selected(), Some("wired"));
+    assert_eq!(h.app.link.selected(), Some("bluetooth"));
 
-    let _ = h.app.update(Message::ChooseTransport("receiver".into()));
+    let messages = click_text(&h.app, "2.4 GHz receiver");
+    assert!(
+        matches!(messages.as_slice(), [Message::ChooseTransport(chosen)] if chosen == "receiver")
+    );
+    for message in messages {
+        let _ = h.app.update(message);
+    }
     assert_eq!(h.app.transport_switch.as_deref(), Some("receiver"));
     assert!(h.app.session.keymap().dirty());
-    let _ = h.app.update(Message::CancelTransportSwitch);
+    let messages = click_text(&h.app, "Keep editing");
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::CancelTransportSwitch]
+    ));
+    for message in messages {
+        let _ = h.app.update(message);
+    }
     assert!(h.app.transport_switch.is_none());
     assert!(h.app.session.keymap().dirty());
-    assert_eq!(*h.attachments.lock().unwrap(), [Some("wired".into())]);
+    assert_eq!(*h.attachments.lock().unwrap(), [Some("bluetooth".into())]);
 
     let _ = h.app.update(Message::ChooseTransport("receiver".into()));
-    let _ = h.app.update(Message::ConfirmTransportSwitch);
+    let messages = click_text(&h.app, "Discard & switch");
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::ConfirmTransportSwitch]
+    ));
+    for message in messages {
+        let _ = h.app.update(message);
+    }
     drain(&mut h.app);
     assert_eq!(h.app.link.selected(), Some("receiver"));
     assert_ne!(h.app.session.connection(), &generation);
@@ -335,10 +392,85 @@ fn permission_setup_retries_the_failed_selected_receiver() {
     drain(&mut h.app);
     assert_eq!(h.app.notice, "Injected attach failure");
     h.reject_attach.store(false, Ordering::SeqCst);
+    h.app.keyboard_access = KeyboardAccess::Pending(AccessRule::Usb);
     let _ = h
         .app
         .update(Message::KeyboardAccessFinished(Ok("Installed".into())));
     drain(&mut h.app);
     assert_eq!(h.app.link.selected(), Some("receiver"));
+    assert_eq!(h.app.session.keymap().status(), &Status::Ready);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn usb_permission_setup_cannot_retry_a_pinned_bluetooth_endpoint() {
+    let mut h = DiscoveryApp::new(false);
+    h.app.config.data_directory = Some("unused".into());
+    h.reject_attach.store(true, Ordering::SeqCst);
+    h.observe(ready("bluetooth"));
+    h.observe(ready("wired"));
+    assert_eq!(h.app.link.selected(), Some("bluetooth"));
+
+    for message in click_text(&h.app, "⚙") {
+        let _ = h.app.update(message);
+    }
+    let labels = rendered_text(&h.app);
+    assert!(labels.contains(&"Find connections".into()));
+    assert!(!labels.contains(&"Set up keyboard access".into()));
+    assert!(!labels.contains(&"Receiver live updates…".into()));
+
+    h.reject_attach.store(false, Ordering::SeqCst);
+    h.app.keyboard_access = KeyboardAccess::Pending(AccessRule::Usb);
+    let _ = h
+        .app
+        .update(Message::KeyboardAccessFinished(Ok("Installed".into())));
+    drain(&mut h.app);
+    assert_eq!(*h.attachments.lock().unwrap(), [Some("bluetooth".into())]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bluetooth_setup_needs_its_own_consent_and_retries_only_the_pinned_keyboard() {
+    let mut h = DiscoveryApp::new(false);
+    h.app.config.data_directory = Some("unused".into());
+    h.reject_attach.store(true, Ordering::SeqCst);
+    h.observe(ready("bluetooth"));
+    let _ = h
+        .app
+        .update(Message::EnableKeyboardAccess(AccessRule::Bluetooth));
+    assert_eq!(h.app.keyboard_access, KeyboardAccess::Idle);
+    for label in ["⚙", "Bluetooth access…"] {
+        let messages = click_text_at_width(&h.app, label, 360.0);
+        assert_eq!(messages.len(), 1);
+        let _ = h.app.update(messages.into_iter().next().unwrap());
+    }
+    assert_eq!(
+        h.app.keyboard_access,
+        KeyboardAccess::Confirm(AccessRule::Bluetooth)
+    );
+    let labels = rendered_text(&h.app);
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("key and pointer reports") && label.contains("persists"))
+    );
+    assert!(matches!(
+        click_text_at_width(&h.app, "Allow Bluetooth access", 360.0).as_slice(),
+        [Message::EnableKeyboardAccess(AccessRule::Bluetooth)]
+    ));
+    let cancel = click_text_at_width(&h.app, "Cancel", 360.0);
+    assert!(matches!(cancel.as_slice(), [Message::CancelInputAccess]));
+    let _ = h.app.update(cancel.into_iter().next().unwrap());
+    assert_eq!(h.app.keyboard_access, KeyboardAccess::Idle);
+    h.reject_attach.store(false, Ordering::SeqCst);
+    h.app.keyboard_access = KeyboardAccess::Pending(AccessRule::Bluetooth);
+    let _ = h
+        .app
+        .update(Message::KeyboardAccessFinished(Ok("Installed".into())));
+    drain(&mut h.app);
+    assert_eq!(
+        *h.attachments.lock().unwrap(),
+        [Some("bluetooth".into()), Some("bluetooth".into())]
+    );
     assert_eq!(h.app.session.keymap().status(), &Status::Ready);
 }

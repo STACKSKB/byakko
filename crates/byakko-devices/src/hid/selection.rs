@@ -17,7 +17,7 @@ pub(crate) fn same_path(left: &str, right: &str) -> bool {
 pub struct Identity {
     pub bus: Bus,
     pub path: String,
-    /// OS USB parent identifier, when available from the collection inventory.
+    /// USB parent or Bluetooth remote identity supplied by the OS, when available.
     pub physical_device: Option<String>,
     pub vendor_id: u16,
     pub product_id: u16,

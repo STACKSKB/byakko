@@ -2,7 +2,7 @@
 use super::apply_error::{ApplyResult, not_attempted};
 use super::transaction::{no_logical_setter_sent, pacing, save_encoded_backup};
 use super::{
-    FeatureSetter, HidDevice, Result, Selection, Session, lighting_restore_report,
+    FeatureSetter, Handle, Result, Selection, Session, lighting_restore_report,
     read_lighting_on_device, read_macro_on_device, read_picture_on_device, read_settings_on_device,
     snapshot_on_device, write_binding, write_lighting_report, write_macro_bytes,
 };
@@ -36,7 +36,7 @@ pub(super) fn capture_selected(
 
 fn capture_configuration_on_device(
     selection: Selection<'_>,
-    device: &HidDevice,
+    device: &Handle,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<byakko_protocol::nia87::configuration::Configuration> {
     let keymaps = snapshot_on_device(selection, device)?;
@@ -150,7 +150,7 @@ pub(super) fn apply_configuration_selected(
 
 fn recover_configuration(
     selection: Selection<'_>,
-    device: &HidDevice,
+    device: &Handle,
     attempted: &byakko_protocol::nia87::configuration::Configuration,
     original: &byakko_protocol::nia87::configuration::Configuration,
     reverse: &crate::nia87::configuration_plan::ChangeSummary,
@@ -325,7 +325,7 @@ fn track_configuration_setter(result: Result<()>, setter_started: &mut bool) -> 
 }
 
 fn write_configuration_changes(
-    device: &HidDevice,
+    device: &Handle,
     before: &byakko_protocol::nia87::configuration::Configuration,
     target: &byakko_protocol::nia87::configuration::Configuration,
     plan: &crate::nia87::configuration_plan::ChangeSummary,

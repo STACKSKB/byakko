@@ -54,6 +54,22 @@ fn export_screen_matrix() {
         std::env::var_os("BYAKKO_WORKSPACE_PNG_DIR").expect("choose an output directory"),
     );
     std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let mut h = DiscoveryApp::new(false);
+        h.app.config.data_directory = Some(dir.clone());
+        h.observe(Availability::Choices(
+            ["wired", "receiver", "bluetooth"]
+                .map(test_endpoint)
+                .to_vec(),
+        ));
+        snapshot(&h.app, "connections", &dir, 360, 480);
+        let _ = h.app.update(Message::ChooseTransport("bluetooth".into()));
+        drain(&mut h.app);
+        let _ = h.app.update(Message::ToggleMenu);
+        let _ = h.app.update(Message::ReviewInputAccess);
+        snapshot(&h.app, "bluetooth-permission", &dir, 360, 480);
+    }
     let mut app = fixture();
     app.config.data_directory = Some(dir.clone());
     app.link
@@ -153,9 +169,9 @@ fn export_screen_matrix() {
     render(&app, "gear");
     #[cfg(target_os = "linux")]
     {
-        let _ = app.update(Message::ReviewReceiverAccess);
+        let _ = app.update(Message::ReviewInputAccess);
         render(&app, "receiver-permission");
-        let _ = app.update(Message::CancelReceiverAccess);
+        let _ = app.update(Message::CancelInputAccess);
     }
     app.menu_open = false;
     let _ = app.update(Message::Appearance(appearance::Message::Open));

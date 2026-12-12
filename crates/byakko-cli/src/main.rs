@@ -4,12 +4,48 @@ use byakko_core::{
 };
 use byakko_devices::{
     Executor,
-    hid::{DeviceInfo, HidApi, ReportMetadata},
-    nia87::{self, BoundNia87Adapter},
+    hid::{Bus, DeviceInfo, HidApi, ReportMetadata},
+    nia87::{
+        self, BoundNia87Adapter,
+        device::{self, Availability, Candidate, Target},
+    },
 };
 use std::{path::PathBuf, time::Duration};
 
-const USAGE: &str = "byakko-cli [--demo] <devices [--bluetooth]|describe|read|plan-keymap FILE|apply-keymap FILE|list-macros|read-macro SLOT|plan-macro FILE|apply-macro FILE|assign-macro SLOT LAYER KEY BINDING|read-lighting|read-picture|read-settings|plan-lighting FILE|apply-lighting FILE|plan-picture FILE|apply-picture FILE|plan-settings FILE|apply-settings FILE|capture-archive NEW_FILE|compare-archives BEFORE TARGET>";
+const USAGE: &str = "byakko-cli [--demo | --transport <wired|receiver|bluetooth>] <devices [--bluetooth]|describe|read|plan-keymap FILE|apply-keymap FILE|list-macros|read-macro SLOT|plan-macro FILE|apply-macro FILE|assign-macro SLOT LAYER KEY BINDING|read-lighting|read-picture|read-settings|plan-lighting FILE|apply-lighting FILE|plan-picture FILE|apply-picture FILE|plan-settings FILE|apply-settings FILE|capture-archive NEW_FILE|compare-archives BEFORE TARGET>";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Automatic,
+    Demo,
+    Transport(Transport),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Transport {
+    Wired,
+    Receiver,
+    Bluetooth,
+}
+
+impl Transport {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Wired => "wired",
+            Self::Receiver => "receiver",
+            Self::Bluetooth => "bluetooth",
+        }
+    }
+
+    fn matches(self, candidate: &Candidate) -> bool {
+        let identity = match self {
+            Self::Wired => (Bus::Usb, 0x4015),
+            Self::Receiver => (Bus::Usb, 0x4011),
+            Self::Bluetooth => (Bus::Bluetooth, 0x4013),
+        };
+        (candidate.bus, candidate.pid) == identity
+    }
+}
 
 #[derive(Debug, PartialEq)]
 enum Feature {
@@ -54,10 +90,19 @@ enum Command {
     },
 }
 
-fn parse(arguments: &[String]) -> Result<(bool, Command), String> {
-    let (demo, arguments) = match arguments {
-        [flag, rest @ ..] if flag == "--demo" => (true, rest),
-        _ => (false, arguments),
+fn parse(arguments: &[String]) -> Result<(Mode, Command), String> {
+    let (mode, arguments) = match arguments {
+        [flag, rest @ ..] if flag == "--demo" => (Mode::Demo, rest),
+        [flag, rest @ ..] if flag == "--transport" => {
+            let (transport, arguments) = match rest {
+                [name, arguments @ ..] if name == "wired" => (Transport::Wired, arguments),
+                [name, arguments @ ..] if name == "receiver" => (Transport::Receiver, arguments),
+                [name, arguments @ ..] if name == "bluetooth" => (Transport::Bluetooth, arguments),
+                _ => return Err("--transport requires wired, receiver, or bluetooth".into()),
+            };
+            (Mode::Transport(transport), arguments)
+        }
+        _ => (Mode::Automatic, arguments),
     };
     let command = match arguments {
         [] => Command::Help,
@@ -111,7 +156,68 @@ fn parse(arguments: &[String]) -> Result<(bool, Command), String> {
         },
         _ => return Err(format!("Usage: {USAGE}")),
     };
-    Ok((demo, command))
+    if matches!(mode, Mode::Transport(_))
+        && matches!(
+            command,
+            Command::Help
+                | Command::CompareArchives { .. }
+                | Command::Devices
+                | Command::BluetoothDevices
+                | Command::Describe
+        )
+    {
+        return Err("--transport requires a command that communicates with the keyboard".into());
+    }
+    Ok((mode, command))
+}
+
+fn select_target(
+    availability: &Availability,
+    transport: Option<Transport>,
+) -> Result<Target, String> {
+    let candidate = match availability {
+        Availability::Available(candidate) => Some(candidate)
+            .filter(|candidate| transport.is_none_or(|choice| choice.matches(candidate))),
+        Availability::Unavailable => None,
+        Availability::Ambiguous(candidates) => {
+            let choices = device::transport_choices(candidates)
+                .ok_or("Connect one supported keyboard at a time")?;
+            let transport =
+                transport.ok_or("Multiple Nia87 transports found. Choose one with --transport.")?;
+            choices
+                .into_iter()
+                .find(|candidate| transport.matches(candidate))
+        }
+        Availability::EnumerationFailed(reason) => return Err(reason.clone()),
+    };
+    let candidate = candidate.ok_or_else(|| match transport {
+        Some(choice) => format!("No Nia87 connected via {}", choice.name()),
+        None => "Nia87 not connected".into(),
+    })?;
+    Target::from_candidate(candidate).map_err(|error| error.to_string())
+}
+
+fn candidate_listing(candidate: &Candidate) -> String {
+    if candidate.bus == Bus::Bluetooth {
+        format!("Bluetooth {:04x}:{:04x}", candidate.vid, candidate.pid)
+    } else {
+        format!("{candidate:?}")
+    }
+}
+
+fn device_listing(availability: &Availability) -> String {
+    match availability {
+        Availability::Available(candidate) => {
+            format!("Available({})", candidate_listing(candidate))
+        }
+        Availability::Ambiguous(candidates) => {
+            let candidates: Vec<_> = candidates.iter().map(candidate_listing).collect();
+            format!("Ambiguous([{}])", candidates.join(", "))
+        }
+        Availability::Unavailable | Availability::EnumerationFailed(_) => {
+            format!("{availability:?}")
+        }
+    }
 }
 
 fn report_metadata(reports: &ReportMetadata) -> serde_json::Value {
@@ -147,10 +253,11 @@ fn bluetooth_collection(device: &DeviceInfo) -> serde_json::Value {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (demo, command) = parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
+    let (mode, command) = parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
+    let demo = mode == Mode::Demo;
     if command == Command::Help {
         println!(
-            "Usage: {USAGE}\n\nRead returns JSON. Edit its bindings while retaining its revision, then plan-keymap and apply-keymap. Apply uses the cached before-image and native pacing. Keymap, macro and settings verify one readback; lighting and picture report transport acceptance. Settings files must change one scalar. devices --bluetooth lists OS-visible Bluetooth HID metadata without sending reports. --demo never opens hardware."
+            "Usage: {USAGE}\n\nUse --transport before a device command to require one connection, for example byakko-cli --transport bluetooth read-settings.\ndevices --bluetooth lists OS-visible Bluetooth HID metadata without sending reports. --demo never opens hardware.\n\nRead returns JSON. Edit its bindings while retaining its revision, then plan-keymap and apply-keymap. Apply uses the cached before-image and native pacing. Keymap, macro and settings verify one readback; lighting and picture report transport acceptance. Settings files must change one scalar."
         );
         return Ok(());
     }
@@ -181,7 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if demo {
             println!("Demo keyboard (memory)");
         } else {
-            println!("{:?}", nia87::device::availability());
+            println!("{}", device_listing(&device::availability()));
         }
         return Ok(());
     }
@@ -234,15 +341,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let executor = if let Some(device) = memory {
         Executor::spawn(device, PathBuf::new())?
     } else {
-        let candidate = match nia87::device::availability() {
-            nia87::device::Availability::Available(candidate) => candidate,
-            nia87::device::Availability::Unavailable => return Err("Nia87 not connected".into()),
-            nia87::device::Availability::Ambiguous(_) => {
-                return Err("Connect one supported keyboard at a time".into());
-            }
-            nia87::device::Availability::EnumerationFailed(reason) => return Err(reason.into()),
+        let transport = match mode {
+            Mode::Transport(transport) => Some(transport),
+            Mode::Automatic | Mode::Demo => None,
         };
-        let target = nia87::device::Target::from_candidate(&candidate)?;
+        let target = select_target(&device::availability(), transport)?;
         Executor::spawn(
             BoundNia87Adapter::new(target),
             byakko_devices::storage::user_data_dir()?.join("backups"),
@@ -413,14 +516,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candidate(transport: Transport, path: &str) -> Candidate {
+        let (bus, pid, usage_page, usage) = match transport {
+            Transport::Wired => (Bus::Usb, 0x4015, 0xffff, 2),
+            Transport::Receiver => (Bus::Usb, 0x4011, 0xffff, 2),
+            Transport::Bluetooth => (Bus::Bluetooth, 0x4013, 0xff55, 0x0202),
+        };
+        Candidate {
+            bus,
+            path: path.into(),
+            physical_device: Some("private physical identifier".into()),
+            vid: 0x3151,
+            pid,
+            interface: -1,
+            usage_page,
+            usage,
+            manufacturer: Some("private manufacturer string".into()),
+            product: Some("private pairing name".into()),
+        }
+    }
+
     #[test]
     fn bluetooth_inventory_is_a_separate_metadata_only_command() {
-        for (args, demo) in [
-            (vec!["devices", "--bluetooth"], false),
-            (vec!["--demo", "devices", "--bluetooth"], true),
+        for (args, mode) in [
+            (vec!["devices", "--bluetooth"], Mode::Automatic),
+            (vec!["--demo", "devices", "--bluetooth"], Mode::Demo),
         ] {
             let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
-            assert_eq!(parse(&args), Ok((demo, Command::BluetoothDevices)));
+            assert_eq!(parse(&args), Ok((mode, Command::BluetoothDevices)));
         }
         assert!(parse(&["read".into(), "--bluetooth".into()]).is_err());
         assert!(parse(&["devices".into(), "--bluetooth".into(), "extra".into()]).is_err());
@@ -447,12 +571,101 @@ mod tests {
     }
 
     #[test]
+    fn parses_global_transport_for_device_operations_only() {
+        for transport in [Transport::Wired, Transport::Receiver, Transport::Bluetooth] {
+            let args = ["--transport", transport.name(), "read-settings"].map(str::to_owned);
+            assert_eq!(
+                parse(&args),
+                Ok((
+                    Mode::Transport(transport),
+                    Command::ReadFeature(Feature::Settings)
+                ))
+            );
+        }
+        for args in [
+            vec!["--transport"],
+            vec!["--transport", "usb", "read"],
+            vec!["--transport", "bluetooth"],
+            vec!["--transport", "bluetooth", "devices", "--bluetooth"],
+            vec!["--transport", "bluetooth", "describe"],
+            vec!["--transport", "bluetooth", "compare-archives", "a", "b"],
+            vec!["--transport", "bluetooth", "--demo", "read"],
+            vec!["--demo", "--transport", "bluetooth", "read"],
+            vec!["--transport", "bluetooth", "--transport", "wired", "read"],
+        ] {
+            let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn transport_selects_a_unique_target_without_fallback() {
+        let wired = candidate(Transport::Wired, "wired path");
+        let receiver = candidate(Transport::Receiver, "receiver path");
+        let bluetooth = candidate(Transport::Bluetooth, "bluetooth path");
+        let inventory = vec![receiver.clone(), bluetooth.clone(), wired.clone()];
+        let mixed = Availability::Ambiguous(inventory.clone());
+        assert!(select_target(&mixed, None).is_err());
+        for (transport, expected) in [
+            (Transport::Wired, &wired),
+            (Transport::Receiver, &receiver),
+            (Transport::Bluetooth, &bluetooth),
+        ] {
+            let target = select_target(&mixed, Some(transport)).unwrap();
+            assert_eq!(&target.select(&inventory).unwrap(), expected);
+        }
+
+        let wired_only = Availability::Available(wired.clone());
+        assert_eq!(
+            select_target(&wired_only, None).unwrap().product_id(),
+            wired.pid
+        );
+        assert!(select_target(&wired_only, Some(Transport::Bluetooth)).is_err());
+        let bluetooth_only = Availability::Available(bluetooth.clone());
+        assert_eq!(
+            select_target(&bluetooth_only, None).unwrap().product_id(),
+            bluetooth.pid
+        );
+        assert!(select_target(&bluetooth_only, Some(Transport::Receiver)).is_err());
+        let usb_only = Availability::Ambiguous(vec![wired.clone(), receiver]);
+        assert!(select_target(&usb_only, Some(Transport::Bluetooth)).is_err());
+
+        let another_bluetooth = candidate(Transport::Bluetooth, "other bluetooth path");
+        let duplicates = Availability::Ambiguous(vec![wired, bluetooth, another_bluetooth]);
+        assert!(select_target(&duplicates, Some(Transport::Bluetooth)).is_err());
+        assert!(select_target(&duplicates, Some(Transport::Wired)).is_err());
+        assert!(select_target(&Availability::Unavailable, Some(Transport::Bluetooth)).is_err());
+    }
+
+    #[test]
+    fn device_listing_omits_bluetooth_identifiers() {
+        let bluetooth = candidate(Transport::Bluetooth, "private bluetooth path");
+        let bluetooth_only = Availability::Available(bluetooth.clone());
+        assert_eq!(
+            device_listing(&bluetooth_only),
+            "Available(Bluetooth 3151:4013)"
+        );
+
+        let mut wired = candidate(Transport::Wired, "wired path");
+        wired.physical_device = None;
+        wired.manufacturer = None;
+        wired.product = None;
+        let usb_only = Availability::Available(wired.clone());
+        assert_eq!(device_listing(&usb_only), format!("{usb_only:?}"));
+        let mixed = Availability::Ambiguous(vec![wired.clone(), bluetooth]);
+        assert_eq!(
+            device_listing(&mixed),
+            format!("Ambiguous([{wired:?}, Bluetooth 3151:4013])")
+        );
+    }
+
+    #[test]
     fn parsing_is_closed_and_does_not_load_files() {
         let args = ["--demo", "plan-keymap", "not-yet-created.json"].map(str::to_owned);
         assert_eq!(
             parse(&args).unwrap(),
             (
-                true,
+                Mode::Demo,
                 Command::Keymap {
                     apply: false,
                     path: "not-yet-created.json".into()

@@ -2,15 +2,18 @@
 use byakko_desktop::{Availability, Discovery, Endpoint};
 use byakko_devices::{
     Executor,
+    hid::Bus,
     nia87::{self, BoundNia87Adapter},
 };
 
 fn endpoint(candidate: &nia87::device::Candidate) -> Endpoint {
     Endpoint {
         id: candidate.identity().discovery_id(),
+        bus: candidate.bus,
         label: match candidate.pid {
             0x4015 => "Wired USB",
             0x4011 => "2.4 GHz receiver",
+            0x4013 => "Bluetooth",
             _ => "Keyboard",
         },
     }
@@ -26,10 +29,7 @@ fn inventory(scan: nia87::device::Inventory) -> Availability {
         },
         Native::Available(candidate) => Availability::Ready(endpoint(&candidate)),
         Native::Ambiguous(candidates) => match nia87::device::transport_choices(&candidates) {
-            Some((wired, receiver)) => Availability::Choices {
-                wired: endpoint(wired),
-                receiver: endpoint(receiver),
-            },
+            Some(choices) => Availability::Choices(choices.into_iter().map(endpoint).collect()),
             None => Availability::Ambiguous {
                 count: candidates.len(),
             },
@@ -57,6 +57,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let candidate = nia87::device::select_candidate(&availability, expected)
                         .map_err(|error| error.to_string())?;
                     let id = candidate.identity().discovery_id();
+                    #[cfg(target_os = "linux")]
+                    let bus = candidate.bus;
                     let target = nia87::device::Target::from_candidate(candidate)
                         .map_err(|error| error.to_string())?;
                     let adapter = BoundNia87Adapter::new(target);
@@ -67,7 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .downcast_ref::<std::io::Error>()
                                 .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
                             {
-                                return "Linux restricts the notification interface".to_owned();
+                                return if bus == Bus::Bluetooth {
+                                    "Linux restricts access to this Bluetooth keyboard".to_owned()
+                                } else {
+                                    "Linux restricts the notification interface".to_owned()
+                                };
                             }
                             error.to_string()
                         });
@@ -91,6 +97,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Availability::Ready(Endpoint {
                     id: "demo".into(),
                     label: "Demo",
+                    bus: Bus::Other,
                 })
             })?;
             byakko_desktop::run(device.session()?, config, discovery, |_| {
@@ -136,8 +143,9 @@ mod tests {
     }
 
     #[test]
-    fn desktop_choices_label_the_exact_endpoints_in_either_order() {
+    fn desktop_choices_label_the_exact_endpoints_in_transport_order() {
         let wired = Candidate {
+            bus: Bus::Usb,
             path: "usb-path".into(),
             physical_device: Some("usb-parent".into()),
             vid: 0x3151,
@@ -154,29 +162,47 @@ mod tests {
             pid: 0x4011,
             ..wired.clone()
         };
+        let bluetooth = Candidate {
+            bus: Bus::Bluetooth,
+            path: "bluetooth-path".into(),
+            physical_device: Some("bluetooth-parent".into()),
+            pid: 0x4013,
+            interface: -1,
+            usage_page: 0xff55,
+            usage: 0x0202,
+            ..wired.clone()
+        };
         let usb = Endpoint {
             id: wired.identity().discovery_id(),
             label: "Wired USB",
+            bus: Bus::Usb,
         };
         let radio = Endpoint {
             id: receiver.identity().discovery_id(),
             label: "2.4 GHz receiver",
+            bus: Bus::Usb,
         };
-        assert_eq!(
-            with_bluetooth(Native::Available(wired.clone())),
-            Availability::Ready(usb.clone())
-        );
-        assert_eq!(
-            with_bluetooth(Native::Available(receiver.clone())),
-            Availability::Ready(radio.clone())
-        );
-        for candidates in [vec![wired.clone(), receiver.clone()], vec![receiver, wired]] {
+        let bt = Endpoint {
+            id: bluetooth.identity().discovery_id(),
+            label: "Bluetooth",
+            bus: Bus::Bluetooth,
+        };
+        for (candidate, endpoint) in [(&wired, &usb), (&receiver, &radio), (&bluetooth, &bt)] {
             assert_eq!(
-                with_bluetooth(Native::Ambiguous(candidates)),
-                Availability::Choices {
-                    wired: usb.clone(),
-                    receiver: radio.clone()
-                }
+                with_bluetooth(Native::Available(candidate.clone())),
+                Availability::Ready(endpoint.clone())
+            );
+        }
+        for (candidates, endpoints) in [
+            (vec![&receiver, &wired], vec![&usb, &radio]),
+            (vec![&bluetooth, &wired], vec![&usb, &bt]),
+            (vec![&bluetooth, &receiver], vec![&radio, &bt]),
+            (vec![&wired, &bluetooth, &receiver], vec![&usb, &radio, &bt]),
+            (vec![&bluetooth, &receiver, &wired], vec![&usb, &radio, &bt]),
+        ] {
+            assert_eq!(
+                with_bluetooth(Native::Ambiguous(candidates.into_iter().cloned().collect())),
+                Availability::Choices(endpoints.into_iter().cloned().collect())
             );
         }
     }

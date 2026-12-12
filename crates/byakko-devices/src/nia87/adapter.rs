@@ -12,7 +12,7 @@ pub struct BoundNia87Adapter {
     connection: std::sync::OnceLock<Result<(), String>>,
 }
 impl BoundNia87Adapter {
-    /// Bind without device I/O. The selected worker establishes receiver identity
+    /// Bind without device I/O. The selected worker checks wireless board identity
     /// on its first operation and retains that result until explicit reconnect.
     pub fn new(target: device::Target) -> Self {
         Self {

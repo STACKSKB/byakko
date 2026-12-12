@@ -33,6 +33,8 @@ use super::{Bus, DeviceInfo, ReportMetadata, Result, ancestry};
 
 const HOST_REPORT_LEN: usize = 65;
 
+mod bluetooth;
+pub(crate) use bluetooth::{BluetoothDevice, open_bluetooth};
 mod input;
 pub(crate) use input::InputDevice;
 
@@ -123,6 +125,10 @@ fn attributes(handle: HANDLE) -> Result<HIDD_ATTRIBUTES> {
 }
 
 fn capabilities(handle: HANDLE) -> Result<HIDP_CAPS> {
+    Ok(collection_reports(handle)?.0)
+}
+
+fn collection_reports(handle: HANDLE) -> Result<(HIDP_CAPS, Preparsed)> {
     let mut pointer = 0;
     // SAFETY: pointer is a writable opaque preparsed-data pointer. The guard
     // below releases it on every later path.
@@ -138,7 +144,7 @@ fn capabilities(handle: HANDLE) -> Result<HIDP_CAPS> {
             format!("Could not parse HID collection capabilities: status {status:#x}").into(),
         );
     }
-    Ok(caps)
+    Ok((caps, preparsed))
 }
 
 fn interface_number(path: &str) -> i32 {

@@ -29,13 +29,11 @@ pub enum Message {
     DismissMenu,
     RefreshTransports,
     #[cfg(target_os = "linux")]
-    EnableKeyboardAccess,
+    EnableKeyboardAccess(AccessRule),
     #[cfg(target_os = "linux")]
-    ReviewReceiverAccess,
+    ReviewInputAccess,
     #[cfg(target_os = "linux")]
-    CancelReceiverAccess,
-    #[cfg(target_os = "linux")]
-    AllowReceiverAccess,
+    CancelInputAccess,
     #[cfg(target_os = "linux")]
     KeyboardAccessFinished(Result<String, String>),
     ChooseTransport(String),
@@ -49,12 +47,31 @@ pub enum Message {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessRule {
+    Usb,
+    Receiver,
+    Bluetooth,
+}
+
+#[cfg(target_os = "linux")]
+impl AccessRule {
+    pub fn bus(self) -> byakko_devices::hid::Bus {
+        use byakko_devices::hid::Bus;
+        match self {
+            Self::Usb | Self::Receiver => Bus::Usb,
+            Self::Bluetooth => Bus::Bluetooth,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Default, Debug, PartialEq)]
 pub enum KeyboardAccess {
     #[default]
     Idle,
-    ConfirmReceiver,
-    Pending,
+    Confirm(AccessRule),
+    Pending(AccessRule),
     Finished(String),
 }
 

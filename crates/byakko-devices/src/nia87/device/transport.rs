@@ -1,10 +1,13 @@
 use super::Result;
 use crate::hid::{
-    Bus, HidApi, HidDevice,
+    BluetoothDevice, Bus, HidApi, HidDevice,
     selection::{self, Identity, same_path},
 };
 use crate::nia87::bluetooth;
-use byakko_protocol::nia87::receiver::{self, RelayError, Status};
+use byakko_protocol::nia87::{
+    bluetooth::Error as BluetoothError,
+    receiver::{self, RelayError, Status},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{CStr, CString},
@@ -13,6 +16,7 @@ use std::{
 
 const WIRED_PID: u16 = 0x4015;
 const RECEIVER_PID: u16 = 0x4011;
+const BLUETOOTH_PID: u16 = 0x4013;
 
 // OS-held lock survives neither crashes nor process exit. The empty lock file
 // stays on disk; existence alone never means that a transaction is active.
@@ -40,10 +44,20 @@ fn lock_error(error: std::fs::TryLockError) -> Box<dyn std::error::Error + Send 
     }
 }
 
-/// An admitted USB configuration collection (cable or receiver). Bluetooth
-/// inventory entries are never converted to this persisted candidate format.
+fn legacy_usb() -> Bus {
+    Bus::Usb
+}
+
+fn is_usb(bus: &Bus) -> bool {
+    *bus == Bus::Usb
+}
+
+/// A configuration interface, normalized to its vendor application usage.
+/// Historical cable and receiver records omitted the bus.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Candidate {
+    #[serde(default = "legacy_usb", skip_serializing_if = "is_usb")]
+    pub bus: Bus,
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_device: Option<String>,
@@ -59,7 +73,7 @@ pub struct Candidate {
 impl Candidate {
     pub fn identity(&self) -> Identity {
         Identity {
-            bus: Bus::Usb,
+            bus: self.bus,
             path: self.path.clone(),
             physical_device: self.physical_device.clone(),
             vendor_id: self.vid,
@@ -124,7 +138,7 @@ impl std::fmt::Display for TargetSelectionError {
                 f.write_str("The keyboard connection changed. Choose Read / reconnect.")
             }
             Self::TransportSelectionRequired => {
-                f.write_str("Choose Wired USB or the 2.4 GHz receiver to connect.")
+                f.write_str("Choose a keyboard connection before continuing.")
             }
             Self::EnumerationFailed(reason) => f.write_str(reason),
             Self::ReceiverSelectionRequired => f.write_str(
@@ -148,15 +162,13 @@ impl Target {
         let candidate = match candidates {
             [] => return Err(TargetSelectionError::Missing),
             [candidate] => candidate,
-            _ => {
-                let (wired, receiver) = transport_choices(candidates)
-                    .ok_or(TargetSelectionError::Ambiguous(candidates.len()))?;
-                if expected.product_id == WIRED_PID {
-                    wired
-                } else {
-                    receiver
-                }
-            }
+            _ => transport_choices(candidates)
+                .ok_or(TargetSelectionError::Ambiguous(candidates.len()))?
+                .into_iter()
+                .find(|candidate| {
+                    candidate.bus == expected.bus && candidate.pid == expected.product_id
+                })
+                .ok_or(TargetSelectionError::Missing)?,
         };
         let observed = candidate.identity();
         if observed.product_id != expected.product_id
@@ -181,11 +193,16 @@ impl From<selection::SelectionError> for TargetSelectionError {
 }
 
 fn is_nia87_configuration_candidate(identity: &Identity) -> bool {
-    identity.bus == Bus::Usb
-        && identity.vendor_id == 0x3151
-        && matches!(identity.product_id, RECEIVER_PID | WIRED_PID)
-        && identity.usage_page == 0xffff
-        && identity.usage == 2
+    identity.vendor_id == 0x3151
+        && match (identity.bus, identity.product_id) {
+            (Bus::Usb, RECEIVER_PID | WIRED_PID) => {
+                (identity.usage_page, identity.usage) == (0xffff, 2)
+            }
+            (Bus::Bluetooth, BLUETOOTH_PID) => {
+                (identity.usage_page, identity.usage) == bluetooth::VENDOR_USAGE
+            }
+            _ => false,
+        }
 }
 
 /// Result of a read-only OS HID enumeration for the Nia87 configuration
@@ -193,23 +210,29 @@ fn is_nia87_configuration_candidate(identity: &Identity) -> bool {
 /// diagnostics or inferring state from a candidate count.
 pub type Availability = selection::Availability<Candidate>;
 
-/// Identify the wired and receiver collections in a mixed discovery, in that
-/// order. These are separate endpoints with no presumed physical relationship.
-pub fn transport_choices(candidates: &[Candidate]) -> Option<(&Candidate, &Candidate)> {
-    let [first, second] = candidates else {
-        return None;
-    };
-    if same_path(&first.path, &second.path)
-        || !is_nia87_configuration_candidate(&first.identity())
-        || !is_nia87_configuration_candidate(&second.identity())
-    {
+/// Offer at most one candidate of each transport, in stable display order.
+/// Multiple endpoints are independent keyboards until the user selects one.
+pub fn transport_choices(candidates: &[Candidate]) -> Option<Vec<&Candidate>> {
+    if !(2..=3).contains(&candidates.len()) {
         return None;
     }
-    match (first.pid, second.pid) {
-        (WIRED_PID, RECEIVER_PID) => Some((first, second)),
-        (RECEIVER_PID, WIRED_PID) => Some((second, first)),
-        _ => None,
+    let mut choices: Vec<&Candidate> = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if !is_nia87_configuration_candidate(&candidate.identity())
+            || choices
+                .iter()
+                .any(|other| other.pid == candidate.pid || same_path(&other.path, &candidate.path))
+        {
+            return None;
+        }
+        choices.push(candidate);
     }
+    choices.sort_by_key(|candidate| match candidate.pid {
+        WIRED_PID => 0,
+        RECEIVER_PID => 1,
+        _ => 2,
+    });
+    Some(choices)
 }
 
 /// Resolve desktop attachment against current discovery. A mixed inventory
@@ -230,10 +253,10 @@ pub fn select_candidate<'a>(
             }
         }
         Availability::Ambiguous(candidates) => {
-            let (wired, receiver) = transport_choices(candidates)
+            let choices = transport_choices(candidates)
                 .ok_or(TargetSelectionError::Ambiguous(candidates.len()))?;
             let expected = expected.ok_or(TargetSelectionError::TransportSelectionRequired)?;
-            [wired, receiver]
+            choices
                 .into_iter()
                 .find(|candidate| candidate.identity().discovery_id() == expected)
                 .ok_or(TargetSelectionError::Changed)
@@ -284,15 +307,32 @@ pub fn candidates() -> Result<Vec<Candidate>> {
 
 fn matching_candidates(api: &HidApi, selected_path: Option<&str>) -> Vec<Candidate> {
     api.device_list()
-        .filter(|device| device.bus_type() == Bus::Usb)
         .filter_map(|device| {
-            let identity = device.identity();
-            let supported =
-                device.configuration_report && is_nia87_configuration_candidate(&identity);
-            if !supported && !selected_path.is_some_and(|path| same_path(path, &identity.path)) {
-                return None;
+            let mut identity = device.identity();
+            match identity.bus {
+                Bus::Bluetooth if bluetooth::matches_vendor_collection(device) => {
+                    // A Linux node without a remote identity cannot be pinned
+                    // across opens. Keep it visible in metadata only.
+                    #[cfg(target_os = "linux")]
+                    if identity
+                        .physical_device
+                        .as_deref()
+                        .is_none_or(str::is_empty)
+                    {
+                        return None;
+                    }
+                    // Linux exposes the keyboard as the first application on a
+                    // combined node. Pin the vendor application on both OSes.
+                    (identity.usage_page, identity.usage) = bluetooth::VENDOR_USAGE;
+                }
+                Bus::Usb
+                    if device.configuration_report
+                        && is_nia87_configuration_candidate(&identity) => {}
+                Bus::Usb if selected_path.is_some_and(|path| same_path(path, &identity.path)) => {}
+                _ => return None,
             }
             Some(Candidate {
+                bus: identity.bus,
                 path: identity.path,
                 physical_device: identity.physical_device,
                 vid: identity.vendor_id,
@@ -307,9 +347,31 @@ fn matching_candidates(api: &HidApi, selected_path: Option<&str>) -> Vec<Candida
         .collect()
 }
 
+pub(super) enum Handle {
+    Usb(HidDevice),
+    Bluetooth(BluetoothDevice),
+}
+
+pub(in crate::nia87) fn open_bluetooth(target: &Target) -> Result<(Candidate, BluetoothDevice)> {
+    let api = HidApi::new()?;
+    let observed = matching_candidates(&api, Some(&target.identity().path));
+    let candidate = target.select(&observed)?;
+    let path = CString::new(candidate.path.as_str())?;
+    let device = api.open_bluetooth_path(&path)?;
+    Ok((candidate, device))
+}
+
+fn usb_feature_candidates(api: &HidApi) -> Vec<Candidate> {
+    let mut list = matching_candidates(api, None);
+    list.retain(|candidate| candidate.bus == Bus::Usb);
+    list
+}
+
+/// Raw feature-report clients work on USB only. Bluetooth operations
+/// require an explicitly bound Access with a checked keyboard identity.
 pub fn open_unique() -> Result<(Candidate, HidDevice)> {
     let api = HidApi::new()?;
-    let list = matching_candidates(&api, None);
+    let list = usb_feature_candidates(&api);
     let candidate = match list.as_slice() {
         [] => return Err(TargetSelectionError::Missing.into()),
         [candidate] => candidate,
@@ -326,6 +388,9 @@ pub fn open_unique() -> Result<(Candidate, HidDevice)> {
 /// Re-enumerate once, require the selected collection identity to remain
 /// unique, then open that exact path through the same OS enumeration handle.
 pub fn open_expected(target: &Target) -> Result<(Candidate, HidDevice)> {
+    if target.identity().bus != Bus::Usb {
+        return Err(TargetSelectionError::Unsupported.into());
+    }
     let api = HidApi::new()?;
     let observed = matching_candidates(&api, Some(&target.inner.identity().path));
     open_selected(
@@ -366,6 +431,7 @@ pub fn descriptor() -> Result<serde_json::Value> {
 pub fn inspect() -> Result<serde_json::Value> {
     let _lock = transaction_lock()?;
     let (candidate, device) = open_unique()?;
+    let device = Handle::Usb(device);
     let mut replies = Vec::new();
     for opcode in [0x80u8, 0x85] {
         let request = byakko_protocol::nia87::protocol::read_request(opcode, 0, 0);
@@ -533,29 +599,42 @@ fn receiver_exchange(
     unreachable!("receiver poll count is nonzero")
 }
 
-impl FeatureSetter for HidDevice {
+impl FeatureSetter for Handle {
     fn send_setter(&self, report: &[u8]) -> Result<()> {
         let mut logical_send_started = false;
         let submit = || {
-            if self.product_id() == 0x4011 {
-                let command: &[u8; 65] = report
-                    .try_into()
-                    .map_err(|_| "Nia87 feature report must be 65 bytes")?;
-                if command[0] != 0 {
-                    return Err("Nia87 feature report must have report ID zero".into());
+            let command: &[u8; 65] = report
+                .try_into()
+                .map_err(|_| "Nia87 feature report must be 65 bytes")?;
+            if command[0] != 0 {
+                return Err("Nia87 feature report must have report ID zero".into());
+            }
+            match self {
+                Self::Bluetooth(device) => {
+                    let payload = command[1..].try_into()?;
+                    logical_send_started = true;
+                    let result = bluetooth::send_setter(device, payload);
+                    if matches!(&result, Err(e) if e.downcast_ref() == Some(&BluetoothError::Asleep))
+                    {
+                        logical_send_started = false;
+                    }
+                    result
                 }
-                receiver_exchange(
-                    command,
-                    false,
-                    &mut logical_send_started,
-                    |report| self.send_feature_report(report),
-                    |reply| self.get_feature_report(reply),
-                    std::thread::sleep,
-                )?;
-                Ok(())
-            } else {
-                logical_send_started = true;
-                self.send_feature_report(report)
+                Self::Usb(device) if device.product_id() == RECEIVER_PID => {
+                    receiver_exchange(
+                        command,
+                        false,
+                        &mut logical_send_started,
+                        |report| device.send_feature_report(report),
+                        |reply| device.get_feature_report(reply),
+                        std::thread::sleep,
+                    )?;
+                    Ok(())
+                }
+                Self::Usb(device) => {
+                    logical_send_started = true;
+                    device.send_feature_report(report)
+                }
             }
         };
         #[cfg(feature = "research-tools")]
@@ -565,8 +644,8 @@ impl FeatureSetter for HidDevice {
             let mut submit = submit;
             submit()
         };
-        // A failed logical send is uncertain; keep its recovery pacing. A
-        // receiver rejection before that send needs no restore or setter wait.
+        // Uncertain sends keep recovery pacing. A receiver rejection before
+        // the send or an exact Bluetooth sleep echo needs no restore.
         if result.is_err() && logical_send_started {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
@@ -580,18 +659,17 @@ impl FeatureSetter for HidDevice {
     }
 }
 
-pub(super) fn read_payload(
-    device: &HidDevice,
-    opcode: u8,
-    index: u8,
-    page: u8,
-) -> Result<[u8; 64]> {
+pub(super) fn read_payload(device: &Handle, opcode: u8, index: u8, page: u8) -> Result<[u8; 64]> {
     let mut request = [0u8; 65];
     request[1..].copy_from_slice(&byakko_protocol::nia87::protocol::read_request(
         opcode, index, page,
     ));
-    let exchange = |reply: &mut [u8; 65]| {
-        if device.product_id() == 0x4011 {
+    let exchange = |reply: &mut [u8; 65]| match device {
+        Handle::Bluetooth(radio) => {
+            *reply = host_report(bluetooth::read(radio, request[1..].try_into()?)?);
+            Ok(65)
+        }
+        Handle::Usb(device) if device.product_id() == RECEIVER_PID => {
             *reply = receiver_exchange(
                 &request,
                 true,
@@ -602,14 +680,13 @@ pub(super) fn read_payload(
             )?
             .expect("receiver read requests a reply");
             Ok(65)
-        } else {
-            feature_read_exchange(
-                &request,
-                reply,
-                |request| device.send_feature_report(request),
-                |reply| device.get_feature_report(reply),
-            )
         }
+        Handle::Usb(device) => feature_read_exchange(
+            &request,
+            reply,
+            |request| device.send_feature_report(request),
+            |reply| device.get_feature_report(reply),
+        ),
     };
     #[cfg(feature = "research-tools")]
     let (n, reply) = crate::research_trace::read(&request, exchange)?;
@@ -627,7 +704,7 @@ pub(super) fn read_payload(
 /// One HID handle held under the same OS lock for a complete operation.
 /// Fields drop in declaration order: close the device before releasing the lock.
 pub(super) struct Session {
-    device: HidDevice,
+    device: Handle,
     _lock: std::fs::File,
 }
 
@@ -644,7 +721,7 @@ impl Session {
         Ok(session)
     }
 
-    fn open_locked(lock: std::fs::File, open: impl FnOnce() -> Result<HidDevice>) -> Result<Self> {
+    fn open_locked(lock: std::fs::File, open: impl FnOnce() -> Result<Handle>) -> Result<Self> {
         let device = open()?;
         Ok(Self {
             device,
@@ -652,7 +729,7 @@ impl Session {
         })
     }
 
-    pub(super) fn device(&self) -> &HidDevice {
+    pub(super) fn device(&self) -> &Handle {
         &self.device
     }
 }
@@ -667,6 +744,7 @@ mod tests {
 
     fn candidate(path: &str) -> Candidate {
         Candidate {
+            bus: crate::hid::Bus::Usb,
             path: path.into(),
             physical_device: Some(format!("usb-parent-{path}")),
             vid: 0x3151,
@@ -736,7 +814,7 @@ mod tests {
         api.devices
             .push(collection("radio", Bus::Usb, RECEIVER_PID, true));
         let both = super::matching_candidates(&api, None);
-        assert_eq!(transport_choices(&both).unwrap().1.path, "radio");
+        assert_eq!(transport_choices(&both).unwrap()[1].path, "radio");
         assert_eq!(target.select(&both).unwrap(), *selected);
 
         // A Bluetooth replacement at the old path must not cause fallback.
@@ -748,6 +826,96 @@ mod tests {
         let observed = super::matching_candidates(&api, Some("cable"));
         assert_eq!(target.select(&observed), Err(TargetSelectionError::Missing));
         assert!(api.open_path(c"cable").is_err());
+    }
+
+    #[test]
+    fn bluetooth_vendor_shape_and_remote_identity_survive_mixed_selection() {
+        use crate::hid::{Bus, DeviceInfo, HidApi, ReportMetadata};
+        let mut api = HidApi {
+            devices: vec![DeviceInfo {
+                path: c"radio-keyboard".into(),
+                bus: Bus::Bluetooth,
+                vid: 0x3151,
+                pid: super::BLUETOOTH_PID,
+                usage_page: 0xff55,
+                usage: 0x0202,
+                physical_device: Some("selected-peer".into()),
+                interface: -1,
+                manufacturer: None,
+                product: None,
+                release: 0,
+                reports: ReportMetadata::Capabilities {
+                    input_bytes: 66,
+                    output_bytes: 66,
+                    feature_bytes: 0,
+                },
+                configuration_report: false,
+                keyboard: false,
+            }],
+        };
+        let scan = super::inventory(&api);
+        let radio = select_candidate(&scan.configuration, None).unwrap();
+        assert_eq!(radio.bus, Bus::Bluetooth);
+        let target = Target::from_candidate(radio).unwrap();
+        let (wired, receiver) = mixed_transports();
+        let mut all = vec![receiver.clone(), radio.clone(), wired.clone()];
+        assert_eq!(transport_choices(&all).unwrap(), [&wired, &receiver, radio]);
+        assert_eq!(target.select(&all).as_ref(), Ok(radio));
+        all[1].physical_device = Some("replacement-peer".into());
+        assert_eq!(target.select(&all), Err(TargetSelectionError::Changed));
+        assert_eq!(
+            target.select(&[receiver, wired]),
+            Err(TargetSelectionError::Missing)
+        );
+
+        assert!(super::usb_feature_candidates(&api).is_empty());
+        api.devices.push(DeviceInfo {
+            path: c"raw-usb".into(),
+            bus: Bus::Usb,
+            vid: 0x3151,
+            pid: WIRED_PID,
+            usage_page: 0xffff,
+            usage: 2,
+            interface: 2,
+            physical_device: None,
+            manufacturer: None,
+            product: None,
+            release: 0,
+            reports: ReportMetadata::Unavailable,
+            configuration_report: true,
+            keyboard: false,
+        });
+        assert!(matches!(
+            super::inventory(&api).configuration,
+            Availability::Ambiguous(_)
+        ));
+        assert!(matches!(super::usb_feature_candidates(&api).as_slice(), [c] if c.path=="raw-usb"));
+        api.devices.pop();
+
+        api.devices[0].reports = ReportMetadata::Unavailable;
+        assert!(super::matching_candidates(&api, Some("radio-keyboard")).is_empty());
+        assert_eq!(
+            super::inventory(&api).configuration,
+            Availability::Unavailable
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let node = &mut api.devices[0];
+            (node.usage_page, node.usage) = (1, 6);
+            node.keyboard = true;
+            node.reports = ReportMetadata::Descriptor(vec![
+                5, 1, 9, 6, 0xa1, 1, 0xc0, 6, 0x55, 0xff, 10, 2, 2, 0xa1, 1, 0x85, 6, 0x75, 8,
+                0x95, 65, 0x81, 0, 0x91, 0, 0xc0,
+            ]);
+            let observed = super::matching_candidates(&api, Some("radio-keyboard"));
+            assert_eq!(target.select(&observed).as_ref(), Ok(radio));
+            for missing in [None, Some(String::new())] {
+                api.devices[0].physical_device = missing;
+                let scan = super::inventory(&api);
+                assert_eq!(scan.bluetooth, super::bluetooth::Presence::Nia87);
+                assert_eq!(scan.configuration, Availability::Unavailable);
+            }
+        }
     }
 
     #[test]
@@ -799,7 +967,7 @@ mod tests {
             vec![wired.clone(), receiver.clone()],
             vec![receiver.clone(), wired.clone()],
         ] {
-            assert_eq!(transport_choices(&inventory), Some((&wired, &receiver)));
+            assert_eq!(transport_choices(&inventory), Some(vec![&wired, &receiver]));
             let availability = classify(Ok(inventory));
             assert_eq!(
                 select_candidate(&availability, None),

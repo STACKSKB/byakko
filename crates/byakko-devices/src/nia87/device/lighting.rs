@@ -47,9 +47,9 @@ impl HostLightingSession {
         if !matches!(desired.effect_id, 20..=22) {
             return Err(not_attempted("Host lighting requires screen or music mode"));
         }
-        if selection.is_receiver() {
+        if selection.is_wireless() {
             return Err(not_attempted(
-                "Host lighting over the Nia87 receiver is not verified",
+                "Screen and music streaming require a wired USB connection",
             ));
         }
         let session = Session::open_for_write(selection)?;
@@ -135,7 +135,7 @@ impl Drop for HostLightingSession {
 }
 
 pub(super) fn read_lighting_on_device(
-    device: &HidDevice,
+    device: &Handle,
 ) -> Result<byakko_protocol::nia87::lighting::Lighting> {
     let response = read_payload(
         device,
@@ -151,7 +151,7 @@ pub(super) fn read_lighting_on_device(
     )?)
 }
 
-pub(super) fn write_lighting_report(device: &HidDevice, report: &[u8; 64]) -> Result<()> {
+pub(super) fn write_lighting_report(device: &Handle, report: &[u8; 64]) -> Result<()> {
     let mut host = [0u8; 65];
     host[1..].copy_from_slice(report);
     device.send_setter(&host)?;
@@ -187,7 +187,7 @@ pub(super) fn apply_lighting_with(
 }
 
 fn apply_lighting_on_device(
-    device: &HidDevice,
+    device: &Handle,
     expected: &byakko_protocol::nia87::lighting::Lighting,
     setting: &byakko_protocol::nia87::lighting::LightingSetting,
     backup_dir: &std::path::Path,

@@ -1812,13 +1812,16 @@ fn failed_picture_activation_does_not_read_or_retry_and_keeps_diagnostic() {
 }
 
 fn test_endpoint(id: &str) -> Endpoint {
-    let label = match id {
-        "receiver" | "second" => "2.4 GHz receiver",
-        _ => "Wired USB",
+    use byakko_devices::hid::Bus;
+    let (label, bus) = match id {
+        "receiver" | "second" => ("2.4 GHz receiver", Bus::Usb),
+        "bluetooth" => ("Bluetooth", Bus::Bluetooth),
+        _ => ("Wired USB", Bus::Usb),
     };
     Endpoint {
         id: id.into(),
         label,
+        bus,
     }
 }
 
@@ -1888,14 +1891,16 @@ impl DiscoveryApp {
                 }
                 let inventory = available.lock().unwrap();
                 let endpoint = match (&*inventory, expected) {
-                    (Availability::Ready(endpoint), None) => endpoint,
-                    (Availability::Ready(endpoint), Some(id)) if endpoint.id == id => endpoint,
-                    (Availability::Choices { wired, .. }, Some(id)) if wired.id == id => wired,
-                    (Availability::Choices { receiver, .. }, Some(id)) if receiver.id == id => {
-                        receiver
+                    (Availability::Ready(endpoint), None) => Some(endpoint),
+                    (Availability::Ready(endpoint), Some(id)) if endpoint.id == id => {
+                        Some(endpoint)
                     }
-                    _ => return Err("Selected keyboard is unavailable".into()),
-                };
+                    (Availability::Choices(endpoints), Some(id)) => {
+                        endpoints.iter().find(|endpoint| endpoint.id == id)
+                    }
+                    _ => None,
+                }
+                .ok_or("Selected keyboard is unavailable")?;
                 let id = endpoint.id.clone();
                 let worker = Executor::spawn(
                     DiscoveredDevice {
@@ -2471,10 +2476,10 @@ mod tester;
 fn keyboard_access_is_disabled_in_demo_and_reports_cancel_during_modal() {
     use crate::form::application::KeyboardAccess;
     let (mut app, _) = app(false);
-    let _ = app.update(Message::EnableKeyboardAccess);
+    let _ = app.update(Message::EnableKeyboardAccess(AccessRule::Usb));
     assert_eq!(app.keyboard_access, KeyboardAccess::Idle);
 
-    app.keyboard_access = KeyboardAccess::Pending;
+    app.keyboard_access = KeyboardAccess::Pending(AccessRule::Usb);
     app.transport_switch = Some("receiver".into());
     let _ = app.update(Message::KeyboardAccessFinished(Err("Cancelled".into())));
     assert_eq!(
@@ -2490,10 +2495,13 @@ fn receiver_access_requires_a_separate_confirmation() {
     use crate::form::application::KeyboardAccess;
     let (mut app, _) = app(false);
     app.config.data_directory = Some(std::path::PathBuf::from("/unused"));
-    let _ = app.update(Message::AllowReceiverAccess);
+    let _ = app.update(Message::EnableKeyboardAccess(AccessRule::Receiver));
     assert_eq!(app.keyboard_access, KeyboardAccess::Idle);
-    let _ = app.update(Message::ReviewReceiverAccess);
-    assert_eq!(app.keyboard_access, KeyboardAccess::ConfirmReceiver);
-    let _ = app.update(Message::CancelReceiverAccess);
+    let _ = app.update(Message::ReviewInputAccess);
+    assert_eq!(
+        app.keyboard_access,
+        KeyboardAccess::Confirm(AccessRule::Receiver)
+    );
+    let _ = app.update(Message::CancelInputAccess);
     assert_eq!(app.keyboard_access, KeyboardAccess::Idle);
 }

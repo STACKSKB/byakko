@@ -1,11 +1,13 @@
-//! Read-only recognition of the observed Nia87 Bluetooth HID vendor collection.
+//! Recognition and ordered I/O for the Nia87 Bluetooth HID vendor collection.
 
-use crate::hid::{Bus, DeviceInfo, HidApi, ReportMetadata};
+use crate::hid::{BluetoothDevice, Bus, DeviceInfo, HidApi, ReportMetadata, Result};
+use byakko_protocol::nia87::bluetooth::{self as wire, Error, Input};
+use std::time::{Duration, Instant};
 
 pub(crate) const VENDOR_USAGE: (u16, u16) = (0xff55, 0x0202);
-pub(crate) const REPORT_PAYLOAD_BYTES: u16 = 65;
+pub(crate) const REPORT_PAYLOAD_BYTES: u16 = (wire::REPORT_LEN - 1) as u16;
 #[cfg(target_os = "linux")]
-pub(crate) const REPORT_ID: u32 = 6;
+pub(crate) const REPORT_ID: u32 = wire::REPORT_ID as u32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Presence {
@@ -27,8 +29,7 @@ pub(super) fn presence(api: &HidApi) -> Presence {
     found
 }
 
-/// Identify the Bluetooth endpoint from OS metadata for discovery. Configuration
-/// requires a separately validated USB collection.
+/// The opened handle and keyboard board ID are validated separately.
 pub fn matches_vendor_collection(device: &DeviceInfo) -> bool {
     if device.bus_type() != Bus::Bluetooth
         || (device.vendor_id(), device.product_id()) != (0x3151, 0x4013)
@@ -56,9 +57,68 @@ pub fn matches_vendor_collection(device: &DeviceInfo) -> bool {
     }
 }
 
+const GETTER_WAIT: Duration = Duration::from_secs(2);
+// Setters have no command reply. Allow time for a negative echo on each
+// report, including intermediate pages. Existing feature pacing follows.
+const SETTER_WAIT: Duration = Duration::from_millis(300);
+
+pub(super) fn read(device: &BluetoothDevice, request: &[u8; 64]) -> Result<[u8; 64]> {
+    device.write_report(&wire::command(request))?;
+    let input = receive(GETTER_WAIT, |wait| device.read_report(wait))?.ok_or(Error::Timeout)?;
+    Ok(wire::getter_reply(request, input)?.ok_or(Error::Timeout)?)
+}
+
+pub(super) fn send_setter(device: &BluetoothDevice, payload: &[u8; 64]) -> Result<()> {
+    device.write_report(&wire::command(payload))?;
+    let response = receive(SETTER_WAIT, |wait| device.read_report(wait))?;
+    Ok(wire::setter_result(payload, response)?)
+}
+
+// OS input can be unrelated keyboard traffic, and onboard notifications may
+// arrive more than once. Neither restarts the wait or resends the command.
+fn receive(
+    timeout: Duration,
+    mut next: impl FnMut(Duration) -> Result<Option<wire::Report>>,
+) -> Result<Option<Input>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        if let Some(report) = next(remaining)? {
+            match wire::decode(&report)? {
+                Input::Event(_) => continue,
+                response => return Ok(Some(response)),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_reports_and_duplicate_events_do_not_consume_the_reply() {
+        let mut event = [0; wire::REPORT_LEN];
+        event[..5].copy_from_slice(&[6, 0x66, 4, 6, 0]);
+        let response = wire::command(&[0x88; 64]);
+        let mut inputs = [None, Some(event), Some(event), Some(response)].into_iter();
+        let mut remaining = GETTER_WAIT;
+        let result = receive(GETTER_WAIT, |wait| {
+            assert!(wait <= remaining);
+            remaining = wait;
+            Ok(inputs.next().expect("did not stop at reply"))
+        })
+        .unwrap();
+        assert_eq!(result, Some(Input::Reply([0x88; 64])));
+        assert!(
+            receive(Duration::ZERO, |_| panic!("expired"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     fn collection(reports: ReportMetadata) -> DeviceInfo {
         DeviceInfo {

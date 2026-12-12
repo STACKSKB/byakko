@@ -1,4 +1,6 @@
 //! Window lifecycle and effect delivery. Feature policy stays in core.
+#[cfg(target_os = "linux")]
+use crate::form::application::{AccessRule, KeyboardAccess};
 use crate::{
     config::Config,
     controller::autosave::{Autosave, Feature as AutoFeature},
@@ -152,7 +154,11 @@ impl App {
     fn reduce(&mut self, message: Message) -> Task<Message> {
         #[cfg(target_os = "linux")]
         if let Message::KeyboardAccessFinished(result) = message {
+            let KeyboardAccess::Pending(rule) = self.keyboard_access else {
+                return Task::none();
+            };
             let retry = result.is_ok()
+                && self.link.selected_bus().is_none_or(|bus| bus == rule.bus())
                 && self.can_choose_transport()
                 && self.transport_switch.is_none()
                 && !self.has_unsaved_changes()
@@ -160,7 +166,7 @@ impl App {
                 && (self.session.keymap().baseline().is_none() || self.observation.unavailable)
                 && (self.link.selected().is_some()
                     || matches!(self.link.presence(), crate::Availability::Ready(_)));
-            self.keyboard_access = crate::form::application::KeyboardAccess::Finished(
+            self.keyboard_access = KeyboardAccess::Finished(
                 result.unwrap_or_else(|error| format!("Keyboard access setup: {error}")),
             );
             if retry {
@@ -171,8 +177,8 @@ impl App {
         if matches!(message, Message::DismissMenu | Message::Close) {
             self.menu_open = false;
             #[cfg(target_os = "linux")]
-            if self.keyboard_access == crate::form::application::KeyboardAccess::ConfirmReceiver {
-                self.keyboard_access = crate::form::application::KeyboardAccess::Idle;
+            if matches!(self.keyboard_access, KeyboardAccess::Confirm(_)) {
+                self.keyboard_access = KeyboardAccess::Idle;
             }
         }
         if let Message::AppearanceSaved(result) = message {
@@ -319,37 +325,36 @@ impl App {
             Message::DismissMenu => {}
             Message::Appearance(_) | Message::AppearanceSaved(_) => unreachable!(),
             #[cfg(target_os = "linux")]
-            Message::ReviewReceiverAccess => {
-                use crate::form::application::KeyboardAccess;
-                if self.config.data_directory.is_some()
-                    && self.keyboard_access != KeyboardAccess::Pending
+            Message::ReviewInputAccess => {
+                if let Some(rule) = self.input_access_rule()
+                    && !matches!(self.keyboard_access, KeyboardAccess::Pending(_))
                 {
-                    self.keyboard_access = KeyboardAccess::ConfirmReceiver;
+                    self.keyboard_access = KeyboardAccess::Confirm(rule);
                 }
                 return Task::none();
             }
             #[cfg(target_os = "linux")]
-            Message::CancelReceiverAccess => {
-                use crate::form::application::KeyboardAccess;
-                if self.keyboard_access == KeyboardAccess::ConfirmReceiver {
+            Message::CancelInputAccess => {
+                if matches!(self.keyboard_access, KeyboardAccess::Confirm(_)) {
                     self.keyboard_access = KeyboardAccess::Idle;
                 }
                 return Task::none();
             }
             #[cfg(target_os = "linux")]
-            Message::EnableKeyboardAccess | Message::AllowReceiverAccess => {
-                use crate::form::application::KeyboardAccess;
-                let events = matches!(message, Message::AllowReceiverAccess);
-                if (events && self.keyboard_access != KeyboardAccess::ConfirmReceiver)
-                    || self.config.data_directory.is_none()
-                    || self.keyboard_access == KeyboardAccess::Pending
+            Message::EnableKeyboardAccess(rule) => {
+                if self
+                    .input_access_rule()
+                    .is_none_or(|current| current.bus() != rule.bus())
+                    || matches!(self.keyboard_access, KeyboardAccess::Pending(_))
+                    || (rule != AccessRule::Usb
+                        && self.keyboard_access != KeyboardAccess::Confirm(rule))
                 {
                     return Task::none();
                 }
-                self.keyboard_access = KeyboardAccess::Pending;
+                self.keyboard_access = KeyboardAccess::Pending(rule);
                 let (sender, receiver) = iced::futures::channel::oneshot::channel();
                 std::thread::spawn(move || {
-                    let _ = sender.send(crate::linux_permissions::enable(events));
+                    let _ = sender.send(crate::linux_permissions::enable(rule));
                 });
                 return Task::perform(
                     async move {
@@ -1766,6 +1771,17 @@ impl App {
         Subscription::batch(subscriptions)
     }
 
+    #[cfg(target_os = "linux")]
+    fn input_access_rule(&self) -> Option<AccessRule> {
+        use byakko_devices::hid::Bus;
+        self.config.data_directory.as_ref()?;
+        match self.link.selected_bus() {
+            Some(Bus::Bluetooth) => Some(AccessRule::Bluetooth),
+            Some(Bus::Usb) | None => Some(AccessRule::Receiver),
+            Some(Bus::Other) => None,
+        }
+    }
+
     fn view(&self) -> Element<'_, Message> {
         crate::widget::focus_navigation::navigate(
             view::application::view(view::application::View {
@@ -1779,10 +1795,8 @@ impl App {
                 transport_opening: self.link.attaching(),
                 #[cfg(target_os = "linux")]
                 keyboard_access: self
-                    .config
-                    .data_directory
-                    .as_ref()
-                    .map(|_| &self.keyboard_access),
+                    .input_access_rule()
+                    .map(|rule| (rule, &self.keyboard_access)),
                 can_choose_transport: self.can_choose_transport(),
                 confirm_transport_switch: self.transport_switch.is_some(),
                 keys: &self.keys,

@@ -4,7 +4,7 @@ use super::apply_error::{
 use super::transaction::{after_prior_setter, apply_with_recovery, pacing, save_json_backup};
 use super::*;
 
-fn read_matrix(device: &HidDevice, opcode: u8, index: u8) -> Result<Vec<[u8; 4]>> {
+fn read_matrix(device: &Handle, opcode: u8, index: u8) -> Result<Vec<[u8; 4]>> {
     read_matrix_with(opcode, index, |opcode, index, page| {
         read_payload(device, opcode, index, page)
     })
@@ -37,7 +37,7 @@ pub(super) fn snapshot_unlocked(selection: Selection<'_>) -> Result<Snapshot> {
     snapshot_on_device(selection, &device)
 }
 
-pub(super) fn snapshot_on_device(selection: Selection<'_>, device: &HidDevice) -> Result<Snapshot> {
+pub(super) fn snapshot_on_device(selection: Selection<'_>, device: &Handle) -> Result<Snapshot> {
     let identity = selection.read_identity(|opcode| read_payload(device, opcode, 0, 0))?;
     let base = read_matrix(device, 0x89, identity.profile)?;
     let function = read_matrix(device, 0x90, 0)?;
@@ -51,7 +51,7 @@ pub(super) fn snapshot_on_device(selection: Selection<'_>, device: &HidDevice) -
 }
 
 pub(super) fn write_binding(
-    device: &HidDevice,
+    device: &Handle,
     function: bool,
     index: u8,
     slot: usize,

@@ -14,7 +14,7 @@ pub(super) fn read_settings_with(
 }
 
 pub(super) fn read_settings_on_device(
-    device: &HidDevice,
+    device: &Handle,
 ) -> Result<byakko_protocol::nia87::settings::Settings> {
     let replies = [0x91, 0x97, 0x92, 0x86]
         .into_iter()

@@ -1,4 +1,5 @@
 //! Bounded background enumeration, independent of the selected-device worker.
+use byakko_devices::hid::Bus;
 use std::{
     io,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
@@ -9,6 +10,7 @@ use std::{
 pub struct Endpoint {
     pub id: String,
     pub label: &'static str,
+    pub bus: Bus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,17 +20,21 @@ pub enum Availability {
     BluetoothKeyboard,
     BluetoothNia87,
     Ready(Endpoint),
-    Choices { wired: Endpoint, receiver: Endpoint },
+    Choices(Vec<Endpoint>),
     Ambiguous { count: usize },
     Error(String),
 }
 
 impl Availability {
     pub fn contains(&self, id: &str) -> bool {
+        self.endpoint(id).is_some()
+    }
+
+    pub fn endpoint(&self, id: &str) -> Option<&Endpoint> {
         match self {
-            Self::Ready(endpoint) => endpoint.id == id,
-            Self::Choices { wired, receiver } => wired.id == id || receiver.id == id,
-            _ => false,
+            Self::Ready(endpoint) if endpoint.id == id => Some(endpoint),
+            Self::Choices(endpoints) => endpoints.iter().find(|endpoint| endpoint.id == id),
+            _ => None,
         }
     }
 }

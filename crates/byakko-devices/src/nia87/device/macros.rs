@@ -3,7 +3,7 @@ use super::transaction::{
     VerifiedStep, after_prior_setter, apply_roundtrip, pacing, save_json_backup,
 };
 use super::transport::FeatureSetter;
-use super::{HidDevice, Result, Selection, Session, read_payload};
+use super::{Handle, Result, Selection, Session, read_payload};
 use serde_json;
 pub fn read_macro(slot: u8) -> Result<Vec<u8>> {
     read_macro_with(Selection::Unique, slot)
@@ -22,7 +22,7 @@ pub(super) fn read_macros_with(selection: Selection<'_>, slots: &[u8]) -> Result
         .collect()
 }
 
-pub(super) fn read_macro_on_device(device: &HidDevice, slot: u8) -> Result<Vec<u8>> {
+pub(super) fn read_macro_on_device(device: &Handle, slot: u8) -> Result<Vec<u8>> {
     crate::rongyuan::yc500::macro_io::read_complete(slot, |opcode, index, page| {
         read_payload(device, opcode, index, page)
             .map_err(|error| format!("Macro {slot}, read page {page}: {error}").into())
@@ -77,7 +77,7 @@ fn submit_macro_bytes(
     Ok(())
 }
 
-pub(super) fn write_macro_bytes(device: &HidDevice, slot: u8, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_macro_bytes(device: &Handle, slot: u8, bytes: &[u8]) -> Result<()> {
     submit_macro_bytes(
         slot,
         bytes,

@@ -10,10 +10,11 @@ mod settings;
 mod transaction;
 mod transport;
 
-use crate::hid::HidDevice;
 use apply_error::ApplyResult;
 #[cfg(test)]
 use apply_error::keymap_apply_error;
+use transport::Handle;
+pub(super) use transport::open_bluetooth;
 
 pub use access::Access;
 use access::Selection;

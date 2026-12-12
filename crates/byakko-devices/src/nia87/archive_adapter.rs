@@ -124,6 +124,7 @@ mod tests {
 
     fn selected_access() -> Access {
         let candidate = crate::nia87::device::Candidate {
+            bus: crate::hid::Bus::Usb,
             path: "unused-test-path".into(),
             physical_device: None,
             vid: 0x3151,

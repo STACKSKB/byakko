@@ -28,14 +28,22 @@ pub(super) enum Selection<'a> {
 }
 
 impl Selection<'_> {
-    pub(super) fn is_receiver(self) -> bool {
-        matches!(self, Self::Expected(access) if access.target.product_id() == 0x4011)
+    pub(super) fn is_wireless(self) -> bool {
+        matches!(self, Self::Expected(access) if matches!(access.target.product_id(), 0x4011 | 0x4013))
     }
 
-    pub(super) fn open(self) -> Result<(Candidate, HidDevice)> {
+    pub(super) fn open(self) -> Result<(Candidate, Handle)> {
         let opened = match self {
-            Self::Unique => open_unique(),
-            Self::Expected(access) => open_expected(&access.target),
+            Self::Unique => open_unique().map(|(candidate, usb)| (candidate, Handle::Usb(usb))),
+            Self::Expected(access)
+                if access.target.identity().bus == crate::hid::Bus::Bluetooth =>
+            {
+                open_bluetooth(&access.target)
+                    .map(|(candidate, radio)| (candidate, Handle::Bluetooth(radio)))
+            }
+            Self::Expected(access) => {
+                open_expected(&access.target).map(|(candidate, usb)| (candidate, Handle::Usb(usb)))
+            }
         }?;
         self.validate_product(opened.0.pid)?;
         Ok(opened)
@@ -104,7 +112,7 @@ impl Access {
         }
     }
 
-    /// Explicit synchronous connection for native research clients. Receiver
+    /// Explicit synchronous connection for native research clients. Wireless
     /// board identity is checked once before this selected access is returned.
     /// Desktop clients use BoundNia87Adapter to perform this on their worker.
     pub fn connect(target: Target) -> Result<Self> {
@@ -117,15 +125,15 @@ impl Access {
         Selection::Expected(self)
     }
 
-    /// Receiver PID is shared by other boards. Establish the selected board
+    /// Wireless PIDs are shared by other boards. Establish the selected board
     /// once when attaching the executor, rather than preflighting each feature.
     pub(crate) fn validate_connection(&self) -> Result<()> {
-        if !self.selection().is_receiver() {
+        if !self.selection().is_wireless() {
             return Ok(());
         }
         let session = Session::open_for(self.selection())?;
         let reply = read_payload(session.device(), 0x8f, 0, 0)?;
-        byakko_protocol::nia87::receiver::validate_board_identity(&reply)?;
+        byakko_protocol::nia87::board::validate_board_identity(&reply)?;
         Ok(())
     }
 
@@ -262,14 +270,20 @@ mod tests {
     use byakko_core::contract::Recovery;
 
     fn selected(pid: u16) -> Access {
+        use crate::hid::Bus;
+        let (bus, usage_page, usage) = match pid {
+            0x4013 => (Bus::Bluetooth, 0xff55, 0x0202),
+            _ => (Bus::Usb, 0xffff, 2),
+        };
         let target = Target::from_candidate(&Candidate {
+            bus,
             path: "selected-collection".into(),
             physical_device: None,
             vid: 0x3151,
             pid,
             interface: 2,
-            usage_page: 0xffff,
-            usage: 2,
+            usage_page,
+            usage,
             manufacturer: None,
             product: None,
         })
@@ -287,7 +301,7 @@ mod tests {
         assert!(Selection::Unique.validate_product(0x4015).is_ok());
         let receiver = selected(0x4011);
         assert!(receiver.selection().validate_product(0x4011).is_ok());
-        assert!(receiver.selection().is_receiver());
+        assert!(receiver.selection().is_wireless());
     }
 
     fn reply(opcode: u8, firmware: u16, profile: u8) -> Result<[u8; 64]> {
@@ -303,7 +317,7 @@ mod tests {
 
     #[test]
     fn feature_first_write_checks_once_and_a_reconnect_cannot_inherit_approval() {
-        for pid in [0x4015, 0x4011] {
+        for pid in [0x4015, 0x4011, 0x4013] {
             let access = selected(pid);
             let mut calls = Vec::new();
             for handle in [&access, &access.clone()] {

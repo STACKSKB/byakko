@@ -19,17 +19,17 @@ pub(super) fn read_picture_with_context(
     read_picture_with_context_on_device(session.device())
 }
 
-fn picture_context(device: &HidDevice) -> Result<[u8; 2]> {
+fn picture_context(device: &Handle) -> Result<[u8; 2]> {
     let lighting = read_lighting_on_device(device)?;
     Ok(lighting.picture_context())
 }
 
-fn read_picture_with_context_on_device(device: &HidDevice) -> Result<(Vec<[u8; 3]>, [u8; 2])> {
+fn read_picture_with_context_on_device(device: &Handle) -> Result<(Vec<[u8; 3]>, [u8; 2])> {
     let context = picture_context(device)?;
     Ok((read_picture_on_device(device)?, context))
 }
 
-pub(super) fn read_picture_on_device(device: &HidDevice) -> Result<Vec<[u8; 3]>> {
+pub(super) fn read_picture_on_device(device: &Handle) -> Result<Vec<[u8; 3]>> {
     read_picture_pages(|opcode, index, page| read_payload(device, opcode, index, page))
 }
 
@@ -44,7 +44,7 @@ fn read_picture_pages(
     )?)
 }
 /// Submit a complete custom picture from a cached before-image.
-/// A successful return means all seven USB reports were accepted, not that an
+/// A successful return means all seven picture reports were accepted, not that an
 /// immediate getter verified firmware persistence.
 pub fn apply_picture(
     expected: &[[u8; 3]],

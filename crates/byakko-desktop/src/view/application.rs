@@ -45,7 +45,10 @@ pub struct View<'a> {
     pub transport_scan_pending: bool,
     pub transport_opening: bool,
     #[cfg(target_os = "linux")]
-    pub keyboard_access: Option<&'a crate::form::application::KeyboardAccess>,
+    pub keyboard_access: Option<(
+        crate::form::application::AccessRule,
+        &'a crate::form::application::KeyboardAccess,
+    )>,
     pub can_choose_transport: bool,
     pub confirm_transport_switch: bool,
     pub keys: &'a keymap::Form,
@@ -95,7 +98,7 @@ pub fn view<'a>(input: View<'a>) -> Element<'a, Message> {
             ))
             .width(Fill);
         let awaiting_choice = input.selected_transport.is_none()
-            && matches!(input.presence, Availability::Choices { .. });
+            && matches!(input.presence, Availability::Choices(_));
         // A failed write or conflict keeps the draft and suspends automatic
         // refresh. The explicit read still targets only the pinned endpoint.
         let recovery = input.selected_transport.is_some() && input.session.requires_manual_read();
@@ -268,9 +271,9 @@ fn transport_controls(input: View<'_>) -> Option<Element<'_, Message>> {
         {
             controls.push(transport_control(input, endpoint))
         }
-        Availability::Choices { wired, receiver } => controls
-            .push(transport_control(input, wired))
-            .push(transport_control(input, receiver)),
+        Availability::Choices(endpoints) => endpoints.iter().fold(controls, |row, endpoint| {
+            row.push(transport_control(input, endpoint))
+        }),
         _ if input.transport_scan_pending => controls,
         _ => return None,
     };
@@ -298,30 +301,49 @@ fn application_menu(input: View<'_>) -> Element<'_, Message> {
         );
     }
     #[cfg(target_os = "linux")]
-    if let Some(access) = input.keyboard_access {
-        use crate::form::application::KeyboardAccess;
-        if *access == KeyboardAccess::ConfirmReceiver {
-            items = column![
-                text("Allow receiver live updates?").size(17),
-                text("Linux also gives programs running as your active desktop user access to key and pointer reports on this receiver interface. The permission persists after reconnecting.").size(14),
-                button("Allow receiver access").on_press(Message::AllowReceiverAccess),
-                button("Cancel").on_press(Message::CancelReceiverAccess),
-            ].spacing(8);
-        } else {
-            let enabled = *access != KeyboardAccess::Pending && input.editing_allowed();
-            items = items
-                .push(
-                    button("Set up keyboard access")
-                        .width(Fill)
-                        .on_press_maybe(enabled.then_some(Message::EnableKeyboardAccess)),
+    if let Some((rule, access)) = input.keyboard_access {
+        use crate::form::application::{AccessRule, KeyboardAccess};
+        let bluetooth = rule == AccessRule::Bluetooth;
+        if *access == KeyboardAccess::Confirm(rule) {
+            let (heading, notice, allow) = if bluetooth {
+                (
+                    "Allow Bluetooth access?",
+                    "Linux gives other programs running as your active desktop user access to key and pointer reports from matching Nia87 Bluetooth keyboards. This permission persists after reconnecting.",
+                    "Allow Bluetooth access",
                 )
-                .push(
-                    button("Receiver live updates…")
-                        .width(Fill)
-                        .on_press_maybe(enabled.then_some(Message::ReviewReceiverAccess)),
-                );
+            } else {
+                (
+                    "Allow receiver live updates?",
+                    "Linux also gives programs running as your active desktop user access to key and pointer reports on this receiver interface. The permission persists after reconnecting.",
+                    "Allow receiver access",
+                )
+            };
+            items = column![
+                text(heading).size(17),
+                text(notice).size(14),
+                button(allow).on_press(Message::EnableKeyboardAccess(rule)),
+                button("Cancel").on_press(Message::CancelInputAccess),
+            ]
+            .spacing(8);
+        } else {
+            let enabled = !matches!(access, KeyboardAccess::Pending(_)) && input.editing_allowed();
+            if !bluetooth {
+                items = items.push(button("Set up keyboard access").width(Fill).on_press_maybe(
+                    enabled.then_some(Message::EnableKeyboardAccess(AccessRule::Usb)),
+                ));
+            }
+            let label = if bluetooth {
+                "Bluetooth access…"
+            } else {
+                "Receiver live updates…"
+            };
+            items = items.push(
+                button(label)
+                    .width(Fill)
+                    .on_press_maybe(enabled.then_some(Message::ReviewInputAccess)),
+            );
             match access {
-                KeyboardAccess::Pending => {
+                KeyboardAccess::Pending(_) => {
                     items = items.push(text("Waiting for Linux permission setup…").size(13))
                 }
                 KeyboardAccess::Finished(message) => items = items.push(text(message).size(13)),
@@ -993,10 +1015,12 @@ pub(crate) fn notice(input: View<'_>) -> Option<String> {
     }
     match input.presence {
         Availability::BluetoothNia87 if input.selected_transport.is_none() => {
-            return Some("Nia87 detected over Bluetooth. Connect via USB or the 2.4 GHz receiver to configure it.".into());
+            return Some("Nia87 detected over Bluetooth. Its configuration interface is unavailable. Try reconnecting, or use USB or the 2.4 GHz receiver.".into());
         }
         Availability::BluetoothKeyboard if input.selected_transport.is_none() => {
-            return Some("Bluetooth keyboard detected. Configure the Nia87 over USB or its 2.4 GHz receiver.".into());
+            return Some(
+                "Bluetooth keyboard detected. No Nia87 configuration connection found.".into(),
+            );
         }
         Availability::Missing | Availability::BluetoothKeyboard | Availability::BluetoothNia87 => {
             return Some(if input.selected_transport.is_some() {
@@ -1007,16 +1031,16 @@ pub(crate) fn notice(input: View<'_>) -> Option<String> {
         }
         Availability::Ambiguous { count } => {
             return Some(format!(
-                "{count} configuration endpoints found. Leave at most one wired USB connection and one 2.4 GHz receiver connected."
+                "{count} configuration endpoints found. Keep only one Nia87 endpoint per connection type."
             ));
         }
         Availability::Error(_) => {
             return Some("Keyboard discovery failed. Try Read / reconnect.".into());
         }
-        Availability::Choices { .. } if input.selected_transport.is_none() => {
+        Availability::Choices(_) if input.selected_transport.is_none() => {
             return Some("Choose a connection to read the keyboard.".into());
         }
-        Availability::Choices { .. }
+        Availability::Choices(_)
             if input
                 .selected_transport
                 .is_some_and(|id| !input.presence.contains(id)) =>
@@ -1031,7 +1055,7 @@ pub(crate) fn notice(input: View<'_>) -> Option<String> {
                 endpoint.label
             ));
         }
-        Availability::Unknown | Availability::Ready(_) | Availability::Choices { .. } => {}
+        Availability::Unknown | Availability::Ready(_) | Availability::Choices(_) => {}
     }
     if input.session.busy() {
         return (!input.notice.is_empty()).then(|| input.notice.into());

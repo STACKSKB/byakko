@@ -2,19 +2,32 @@
 use super::{BoundNia87Adapter, device::WriteIdentity};
 use crate::hid::{self, Bus, HidApi, InputDevice, selection::same_path};
 use byakko_core::contract::DeviceChange;
-use byakko_protocol::nia87::notifications;
+use byakko_protocol::nia87::{bluetooth, notifications};
 use std::time::Duration;
 
+enum Input {
+    Usb(InputDevice),
+    Bluetooth(hid::BluetoothDevice),
+}
+
 pub struct Listener {
-    input: InputDevice,
+    input: Input,
     identity: WriteIdentity,
 }
 
 impl Listener {
-    /// Select the sibling input collection by its physical USB ancestor.
+    /// Bluetooth delivers events on the same collection as command replies.
+    /// USB selects the sibling input collection by its physical USB ancestor.
     /// Never infer a sibling path or choose an arbitrary matching keyboard.
     pub fn open(adapter: &BoundNia87Adapter) -> hid::Result<Self> {
         let selected = adapter.access.target.identity();
+        if selected.bus == Bus::Bluetooth {
+            let (_, device) = super::device::open_bluetooth(&adapter.access.target)?;
+            return Ok(Self {
+                input: Input::Bluetooth(device),
+                identity: adapter.access.identity.clone(),
+            });
+        }
         if selected.bus != Bus::Usb
             || selected.vendor_id != 0x3151
             || !matches!(selected.product_id, 0x4011 | 0x4015)
@@ -58,7 +71,7 @@ impl Listener {
             return Err("This keyboard has ambiguous notification collections".into());
         }
         Ok(Self {
-            input: InputDevice::open(sibling)?,
+            input: Input::Usb(InputDevice::open(sibling)?),
             identity: adapter.access.identity.clone(),
         })
     }
@@ -66,10 +79,21 @@ impl Listener {
     /// Wait at most 100 ms, allowing the owner to stop or switch connections.
     /// This receives an outstanding input report; it does not query firmware.
     pub fn read_timeout(&mut self, timeout: Duration) -> hid::Result<Option<DeviceChange>> {
-        let change = self.input.read_timeout(timeout)?.and_then(|report| {
-            let (report_id, payload) = report.split_first()?;
-            notifications::decode(*report_id, payload)
-        });
+        let change = match &mut self.input {
+            Input::Bluetooth(device) => match device
+                .read_report(timeout)?
+                .as_ref()
+                .map(bluetooth::decode)
+                .transpose()?
+            {
+                Some(bluetooth::Input::Event(change)) => change,
+                _ => None,
+            },
+            Input::Usb(device) => device.read_timeout(timeout)?.and_then(|report| {
+                let (report_id, payload) = report.split_first()?;
+                notifications::decode(*report_id, payload)
+            }),
+        };
         if change == Some(DeviceChange::Configuration) {
             // Reset/profile changes can invalidate the active matrix before
             // the coalesced keymap observation reaches the worker.
