@@ -2059,7 +2059,11 @@ fn failed_write_requires_an_explicit_read_of_the_pinned_endpoint() {
     let attachment_count = h.attachments.lock().unwrap().len();
     h.observe(ready("first"));
     assert_eq!(h.attachments.lock().unwrap().len(), attachment_count);
-    let _ = h.app.update(Message::Read);
+    let messages = notifications::click_text(&h.app, "Read / reconnect");
+    assert!(matches!(messages.as_slice(), [Message::Read]));
+    for message in messages {
+        let _ = h.app.update(message);
+    }
     drain(&mut h.app);
     assert_eq!(h.reads.load(Ordering::SeqCst), 2);
     let _ = h.app.complete(failed_write);

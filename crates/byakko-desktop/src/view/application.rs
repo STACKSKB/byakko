@@ -96,11 +96,14 @@ pub fn view<'a>(input: View<'a>) -> Element<'a, Message> {
             .width(Fill);
         let awaiting_choice = input.selected_transport.is_none()
             && matches!(input.presence, Availability::Choices { .. });
+        // A failed write or conflict keeps the draft and suspends automatic
+        // refresh. The explicit read still targets only the pinned endpoint.
+        let recovery = input.selected_transport.is_some() && input.session.requires_manual_read();
         let reconnect = nav_button(
             text("Read / reconnect").size(14),
             true,
             (input.idle()
-                && !input.has_unsaved_changes
+                && (!input.has_unsaved_changes || recovery)
                 && !input.transport_opening
                 && !awaiting_choice)
                 .then_some(Message::Read),
