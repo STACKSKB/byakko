@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod adapter;
 pub mod archive_adapter;
+pub mod bluetooth;
 pub mod board;
 pub mod configuration;
 pub mod host_adapter;

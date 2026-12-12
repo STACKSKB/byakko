@@ -99,45 +99,7 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IdentityError {
-    Length(usize),
-    Opcode(u8),
-    Board(u16),
-}
-impl std::fmt::Display for IdentityError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Length(length) => write!(
-                f,
-                "Receiver keyboard identity requires 64 bytes, got {length}"
-            ),
-            Self::Opcode(opcode) => write!(
-                f,
-                "Unrelated receiver keyboard identity response: {opcode:02x}"
-            ),
-            Self::Board(board) => write!(
-                f,
-                "Receiver is paired with an unsupported keyboard: {board:04x}"
-            ),
-        }
-    }
-}
-impl std::error::Error for IdentityError {}
-
-pub fn validate_board_identity(payload: &[u8]) -> Result<(), IdentityError> {
-    if payload.len() != 64 {
-        return Err(IdentityError::Length(payload.len()));
-    }
-    if payload[0] != 0x8f {
-        return Err(IdentityError::Opcode(payload[0]));
-    }
-    let board = u16::from_le_bytes([payload[1], payload[2]]);
-    if board != 0x095f {
-        return Err(IdentityError::Board(board));
-    }
-    Ok(())
-}
+pub use super::board::{IdentityError, validate_board_identity};
 
 #[cfg(test)]
 mod tests {

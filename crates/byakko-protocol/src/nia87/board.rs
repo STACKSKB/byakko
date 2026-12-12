@@ -1,6 +1,37 @@
 //! Nia87 physical slots derived from our observed, vendor-default-checked base map.
 //! This table is invariant under subsequent key remapping.
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IdentityError {
+    Length(usize),
+    Opcode(u8),
+    Board(u16),
+}
+impl std::fmt::Display for IdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Length(length) => write!(f, "Keyboard identity requires 64 bytes, got {length}"),
+            Self::Opcode(opcode) => write!(f, "Unrelated keyboard identity response: {opcode:02x}"),
+            Self::Board(board) => write!(f, "Unsupported keyboard board ID: {board:04x}"),
+        }
+    }
+}
+impl std::error::Error for IdentityError {}
+
+pub fn validate_board_identity(payload: &[u8]) -> Result<(), IdentityError> {
+    if payload.len() != 64 {
+        return Err(IdentityError::Length(payload.len()));
+    }
+    if payload[0] != 0x8f {
+        return Err(IdentityError::Opcode(payload[0]));
+    }
+    let board = u16::from_le_bytes([payload[1], payload[2]]);
+    if board != 0x095f {
+        return Err(IdentityError::Board(board));
+    }
+    Ok(())
+}
+
 /// The active profile selects the base matrix. Preserve both observed values
 /// for diagnostic snapshots even when this board cannot be configured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
