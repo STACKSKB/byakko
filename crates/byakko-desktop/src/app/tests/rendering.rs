@@ -277,6 +277,16 @@ fn hover_and_preview_motion_keep_retained_keys_in_sync_at_fractional_scale() {
         case
     );
 
+    // A fast discovery worker can finish inside the refresh message. Hold
+    // this scan until the frame that exercises the progress label.
+    let (release, wait) = std::sync::mpsc::channel();
+    app.link.monitor(
+        Discovery::spawn(move || {
+            let _ = wait.recv();
+            ready("wired")
+        })
+        .unwrap(),
+    );
     let _ = app.update(Message::RefreshTransports);
     assert!(app.link.scan_requested());
     // Moving the stage changes which key edges intersect a damage clip. Keep
@@ -287,6 +297,7 @@ fn hover_and_preview_motion_keep_retained_keys_in_sync_at_fractional_scale() {
         "show connection scan progress",
         2,
     );
+    release.send(()).unwrap();
     assert_ne!(
         moved, case,
         "the progress label must move the board fixture"
