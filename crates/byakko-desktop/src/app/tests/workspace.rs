@@ -3,6 +3,7 @@ use super::*;
 use byakko_core::{
     contract::{CompletionPayload, FeatureResult},
     model::{lighting as light, macros as sequence, picture as rgb},
+    projection::tester::{LayoutSelection, Size as TesterSize, Standard, layout_for},
 };
 use byakko_devices::nia87::{application, looks::Look};
 use iced::{
@@ -190,21 +191,34 @@ fn frame(app: &App, width: u32, height: u32, name: &str) -> BTreeMap<String, Rec
         &mut iced::advanced::Shell::new(&mut Vec::new()),
         &viewport,
     );
-    let mut probe = Bounds {
-        cap_ids: app
+    let (key_ids, expected_count): (Vec<_>, _) = if app.page == Page::Tester {
+        let keys = layout_for(app.tester.layout);
+        (
+            (0..keys.len()).map(|index| index.to_string()).collect(),
+            keys.len(),
+        )
+    } else {
+        let ids = app
             .session
             .descriptor()
             .keys
             .iter()
             .filter(|k| k.visible)
-            .map(|k| (Id::from(format!("cap-{}", k.id)), k.id.clone()))
+            .map(|k| k.id.clone())
+            .collect();
+        (ids, 87)
+    };
+    let mut probe = Bounds {
+        cap_ids: key_ids
+            .into_iter()
+            .map(|id| (Id::from(format!("cap-{id}")), id))
             .collect(),
         ..Default::default()
     };
     scene
         .as_widget_mut()
         .operate(&mut tree, layout, &painter, &mut probe);
-    assert_eq!(probe.caps.len(), 87, "{width}x{height} {name}");
+    assert_eq!(probe.caps.len(), expected_count, "{width}x{height} {name}");
     let inspector = probe.inspector.expect("visible feature inspector");
     if size.width >= app.style.key_sidebar_breakpoint {
         assert!(
@@ -364,14 +378,35 @@ fn nia87_stage_stays_fixed_across_workflows() {
         assert_eq!(frame(&app, w, h, "look-preview"), base);
         let _ = app.update(Message::Picture(picture::Message::RevertPreview));
         assert_eq!(frame(&app, w, h, "look-reverted"), base);
-        for (page, name) in [
-            (Page::Settings, "settings"),
-            (Page::Archive, "diagnostics"),
-            (Page::Tester, "tester"),
-        ] {
+        for (page, name) in [(Page::Settings, "settings"), (Page::Archive, "diagnostics")] {
             app.page = page;
             assert_eq!(frame(&app, w, h, name), base);
         }
+
+        let _ = app.update(Message::Page(Page::Tester));
+        let full_size = frame(&app, w, h, "tester");
+        let compact = LayoutSelection {
+            standard: Standard::Iso,
+            size: TesterSize::Sixty,
+            ..LayoutSelection::default()
+        };
+        let _ = app.update(Message::Tester(crate::form::tester::Message::Layout(
+            compact,
+        )));
+        let compact_caps = frame(&app, w, h, "tester-iso-60");
+        assert!(compact_caps.len() < full_size.len());
+        let compact_keys = layout_for(compact);
+        let cap_for_usage = |usage| {
+            let index = compact_keys
+                .iter()
+                .position(|key| key.usage == Some(usage))
+                .unwrap();
+            compact_caps[&index.to_string()]
+        };
+        assert!(cap_for_usage(0x28).height > cap_for_usage(0x04).height);
+
+        let _ = app.update(Message::Page(Page::Keys));
+        assert_eq!(frame(&app, w, h, "keys-after-tester"), base);
     }
 }
 
