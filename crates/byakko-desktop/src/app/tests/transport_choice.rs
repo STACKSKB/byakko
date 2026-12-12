@@ -20,10 +20,19 @@ fn bluetooth_keyboard_is_informational_and_cannot_replace_a_pinned_target() {
     assert!(h.attachments.lock().unwrap().is_empty());
     assert!(h.app.link.selected().is_none());
 
+    h.observe(Availability::BluetoothNia87);
+    assert!(
+        rendered_text(&h.app)
+            .iter()
+            .any(|s| s.starts_with("Nia87 detected over Bluetooth."))
+    );
+    assert!(h.attachments.lock().unwrap().is_empty());
+    assert!(h.app.link.selected().is_none());
+
     h.observe(ready("wired"));
     edit(&mut h.app);
     let draft = h.app.session.keymap().draft().cloned();
-    h.observe(Availability::BluetoothKeyboard);
+    h.observe(Availability::BluetoothNia87);
     assert_eq!(h.app.session.connection(), &Connection::Disconnected);
     assert_eq!(h.app.link.selected(), Some("wired"));
     assert!(rendered_text(&h.app).contains(&"Keyboard disconnected. Edits kept.".to_owned()));

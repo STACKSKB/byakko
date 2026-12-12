@@ -17,10 +17,13 @@ fn endpoint(candidate: &nia87::device::Candidate) -> Endpoint {
 }
 
 fn inventory(scan: nia87::device::Inventory) -> Availability {
-    use nia87::device::Availability as Native;
+    use nia87::{bluetooth::Presence, device::Availability as Native};
     match scan.configuration {
-        Native::Unavailable if scan.bluetooth_keyboard => Availability::BluetoothKeyboard,
-        Native::Unavailable => Availability::Missing,
+        Native::Unavailable => match scan.bluetooth {
+            Presence::None => Availability::Missing,
+            Presence::Keyboard => Availability::BluetoothKeyboard,
+            Presence::Nia87 => Availability::BluetoothNia87,
+        },
         Native::Available(candidate) => Availability::Ready(endpoint(&candidate)),
         Native::Ambiguous(candidates) => match nia87::device::transport_choices(&candidates) {
             Some((wired, receiver)) => Availability::Choices {
@@ -109,7 +112,7 @@ mod tests {
     fn with_bluetooth(configuration: Native) -> Availability {
         inventory(nia87::device::Inventory {
             configuration,
-            bluetooth_keyboard: true,
+            bluetooth: nia87::bluetooth::Presence::Nia87,
         })
     }
 
@@ -117,6 +120,13 @@ mod tests {
     fn bluetooth_presence_is_only_a_hint_when_no_configurable_endpoint_exists() {
         assert_eq!(
             with_bluetooth(Native::Unavailable),
+            Availability::BluetoothNia87
+        );
+        assert_eq!(
+            inventory(nia87::device::Inventory {
+                configuration: Native::Unavailable,
+                bluetooth: nia87::bluetooth::Presence::Keyboard,
+            }),
             Availability::BluetoothKeyboard
         );
         assert_eq!(

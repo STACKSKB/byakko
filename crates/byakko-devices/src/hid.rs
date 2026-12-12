@@ -24,6 +24,8 @@ compile_error!("The original HID backend currently supports Windows and Linux on
 
 pub use backend::Device as HidDevice;
 pub(crate) use backend::InputDevice;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::descriptor_has_nia87_bluetooth_collection;
 
 /// The host bus is independent of any radio behind a USB receiver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

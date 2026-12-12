@@ -3,6 +3,7 @@ use crate::hid::{
     Bus, HidApi, HidDevice,
     selection::{self, Identity, same_path},
 };
+use crate::nia87::bluetooth;
 use byakko_protocol::nia87::receiver::{self, RelayError, Status};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -248,7 +249,7 @@ pub fn select_candidate<'a>(
 /// without exposing any supported configuration collection.
 pub struct Inventory {
     pub configuration: Availability,
-    pub bluetooth_keyboard: bool,
+    pub bluetooth: bluetooth::Presence,
 }
 
 pub fn discover() -> Inventory {
@@ -256,7 +257,7 @@ pub fn discover() -> Inventory {
         Ok(api) => inventory(&api),
         Err(error) => Inventory {
             configuration: Availability::EnumerationFailed(error.to_string()),
-            bluetooth_keyboard: false,
+            bluetooth: bluetooth::Presence::None,
         },
     }
 }
@@ -264,9 +265,7 @@ pub fn discover() -> Inventory {
 fn inventory(api: &HidApi) -> Inventory {
     Inventory {
         configuration: classify(Ok(matching_candidates(api, None))),
-        bluetooth_keyboard: api
-            .bluetooth_devices()
-            .any(|device| device.has_keyboard_collection()),
+        bluetooth: bluetooth::presence(api),
     }
 }
 
@@ -717,7 +716,7 @@ mod tests {
             ],
         };
         let scan = super::inventory(&api);
-        assert!(!scan.bluetooth_keyboard);
+        assert_eq!(scan.bluetooth, super::bluetooth::Presence::None);
         assert_eq!(scan.configuration, Availability::Unavailable);
         assert_eq!(api.bluetooth_devices().count(), 1);
         assert!(api.open_path(c"bt").is_err());
@@ -730,7 +729,7 @@ mod tests {
         api.devices
             .push(collection("cable", Bus::Usb, WIRED_PID, true));
         let scan = super::inventory(&api);
-        assert!(scan.bluetooth_keyboard);
+        assert_eq!(scan.bluetooth, super::bluetooth::Presence::Keyboard);
         let selected = select_candidate(&scan.configuration, None).unwrap();
         assert_eq!(selected.path, "cable");
         let target = Target::from_candidate(selected).unwrap();

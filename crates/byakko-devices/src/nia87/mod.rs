@@ -4,6 +4,7 @@ pub use adapter::*;
 
 pub mod application;
 pub mod archive_adapter;
+pub mod bluetooth;
 pub mod configuration;
 pub mod configuration_plan;
 pub mod device;

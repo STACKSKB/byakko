@@ -12,6 +12,7 @@ use std::{
 };
 
 use super::{Bus, DeviceInfo, ReportMetadata, Result};
+use crate::nia87::bluetooth::{REPORT_ID, REPORT_PAYLOAD_BYTES, VENDOR_USAGE};
 
 const MAX_DESCRIPTOR: usize = 4096;
 const HOST_REPORT_LEN: usize = 65;
@@ -349,6 +350,7 @@ fn descriptor_from_fd(fd: libc::c_int) -> Result<Vec<u8>> {
 struct DescriptorInfo {
     keyboard: bool,
     notification_input_valid: bool,
+    nia87_bluetooth_collection: bool,
     target: bool,
     target_feature_shape_valid: bool,
     target_feature_count: usize,
@@ -369,6 +371,10 @@ struct GlobalState {
     report_id: Option<u32>,
 }
 
+pub(crate) fn descriptor_has_nia87_bluetooth_collection(bytes: &[u8]) -> bool {
+    parse_descriptor(bytes).is_some_and(|info| info.nia87_bluetooth_collection)
+}
+
 /// Parse HID items and inspect only top-level Application Collections. Usage
 /// values inside nested collections or ordinary feature fields cannot qualify.
 fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
@@ -384,6 +390,11 @@ fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
     let mut notification_collection_depth = None;
     let mut notification_input_count = 0;
     let mut notification_input_valid = true;
+    let mut bluetooth_collection_depth = None;
+    let mut bluetooth_collection_count = 0;
+    let mut bluetooth_input_count = 0;
+    let mut bluetooth_output_count = 0;
+    let mut bluetooth_shape_valid = true;
     let mut report_size = None;
     let mut report_count = None;
     let mut report_id = None;
@@ -449,6 +460,10 @@ fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
                     let page = (usage >> 16) as u16;
                     let usage = usage as u16;
                     keyboard |= (page, usage) == (1, 6);
+                    if (page, usage) == VENDOR_USAGE {
+                        bluetooth_collection_depth = Some(depth + 1);
+                        bluetooth_collection_count += 1;
+                    }
                     if page == 0xffff && usage == 2 {
                         target = true;
                         target_collection_depth = Some(depth + 1);
@@ -489,6 +504,19 @@ fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
                 local_usage = None;
                 local_minimum = None;
             }
+            (0, tag @ (8 | 9 | 11)) if bluetooth_collection_depth.is_some() => {
+                match tag {
+                    8 => bluetooth_input_count += 1,
+                    9 => bluetooth_output_count += 1,
+                    _ => bluetooth_shape_valid = false, // Main: Feature
+                }
+                bluetooth_shape_valid &= value & 1 == 0 // HID Data item
+                    && report_id == Some(REPORT_ID)
+                    && report_size == Some(8)
+                    && report_count == Some(u32::from(REPORT_PAYLOAD_BYTES));
+                local_usage = None;
+                local_minimum = None;
+            }
             (0, 12) => {
                 // Main: End Collection
                 if depth == 0 {
@@ -499,6 +527,9 @@ fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
                 }
                 if notification_collection_depth == Some(depth) {
                     notification_collection_depth = None;
+                }
+                if bluetooth_collection_depth == Some(depth) {
+                    bluetooth_collection_depth = None;
                 }
                 depth -= 1;
                 local_usage = None;
@@ -514,6 +545,12 @@ fn parse_descriptor(bytes: &[u8]) -> Option<DescriptorInfo> {
     (depth == 0 && global_stack.is_empty()).then_some(DescriptorInfo {
         keyboard,
         notification_input_valid: notification_input_valid && notification_input_count == 1,
+        nia87_bluetooth_collection: bluetooth_shape_valid
+            && (
+                bluetooth_collection_count,
+                bluetooth_input_count,
+                bluetooth_output_count,
+            ) == (1, 1, 1),
         target,
         target_feature_shape_valid,
         target_feature_count,

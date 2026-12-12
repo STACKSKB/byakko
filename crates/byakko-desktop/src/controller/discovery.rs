@@ -16,6 +16,7 @@ pub enum Availability {
     Unknown,
     Missing,
     BluetoothKeyboard,
+    BluetoothNia87,
     Ready(Endpoint),
     Choices { wired: Endpoint, receiver: Endpoint },
     Ambiguous { count: usize },

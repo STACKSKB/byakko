@@ -1,0 +1,167 @@
+//! Read-only recognition of the observed Nia87 Bluetooth HID vendor collection.
+
+use crate::hid::{Bus, DeviceInfo, HidApi, ReportMetadata};
+
+pub(crate) const VENDOR_USAGE: (u16, u16) = (0xff55, 0x0202);
+pub(crate) const REPORT_PAYLOAD_BYTES: u16 = 65;
+#[cfg(target_os = "linux")]
+pub(crate) const REPORT_ID: u32 = 6;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Presence {
+    None,
+    Keyboard,
+    Nia87,
+}
+
+pub(super) fn presence(api: &HidApi) -> Presence {
+    let mut found = Presence::None;
+    for device in api.bluetooth_devices() {
+        if matches_vendor_collection(device) {
+            return Presence::Nia87;
+        }
+        if device.has_keyboard_collection() {
+            found = Presence::Keyboard;
+        }
+    }
+    found
+}
+
+/// Identify the Bluetooth endpoint from OS metadata for discovery. Configuration
+/// requires a separately validated USB collection.
+pub fn matches_vendor_collection(device: &DeviceInfo) -> bool {
+    if device.bus_type() != Bus::Bluetooth
+        || (device.vendor_id(), device.product_id()) != (0x3151, 0x4013)
+    {
+        return false;
+    }
+
+    match device.reports() {
+        #[cfg(target_os = "linux")]
+        ReportMetadata::Descriptor(bytes) => {
+            crate::hid::descriptor_has_nia87_bluetooth_collection(bytes)
+        }
+        ReportMetadata::Capabilities {
+            input_bytes,
+            output_bytes,
+            feature_bytes,
+        } => {
+            // Windows exposes top-level usage and maximum report lengths,
+            // including the report ID byte, through HIDP_CAPS.
+            (device.usage_page(), device.usage()) == VENDOR_USAGE
+                && (*input_bytes, *output_bytes, *feature_bytes)
+                    == (REPORT_PAYLOAD_BYTES + 1, REPORT_PAYLOAD_BYTES + 1, 0)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collection(reports: ReportMetadata) -> DeviceInfo {
+        DeviceInfo {
+            bus: Bus::Bluetooth,
+            reports,
+            keyboard: false,
+            configuration_report: false,
+            physical_device: None,
+            path: c"synthetic-hid".into(),
+            vid: 0x3151,
+            pid: 0x4013,
+            interface: -1,
+            usage_page: 0xff55,
+            usage: 0x0202,
+            manufacturer: None,
+            product: None,
+            release: 0,
+        }
+    }
+
+    #[test]
+    fn windows_capabilities_require_exact_bus_identity_and_vendor_collection() {
+        let mut device = collection(ReportMetadata::Capabilities {
+            input_bytes: 66,
+            output_bytes: 66,
+            feature_bytes: 0,
+        });
+        assert!(matches_vendor_collection(&device));
+
+        device.bus = Bus::Usb;
+        assert!(!matches_vendor_collection(&device));
+        device.bus = Bus::Bluetooth;
+        device.pid = 0x4015;
+        assert!(!matches_vendor_collection(&device));
+        device.pid = 0x4013;
+        device.vid = 0x1234;
+        assert!(!matches_vendor_collection(&device));
+        device.vid = 0x3151;
+        device.usage_page = 1;
+        device.usage = 6;
+        assert!(!matches_vendor_collection(&device));
+        (device.usage_page, device.usage) = VENDOR_USAGE;
+
+        for (input_bytes, output_bytes, feature_bytes) in [(65, 66, 0), (66, 65, 0), (66, 66, 1)] {
+            device.reports = ReportMetadata::Capabilities {
+                input_bytes,
+                output_bytes,
+                feature_bytes,
+            };
+            assert!(!matches_vendor_collection(&device));
+        }
+        device.reports = ReportMetadata::Unavailable;
+        assert!(!matches_vendor_collection(&device));
+    }
+
+    #[test]
+    fn a_separate_vendor_collection_takes_priority_over_the_keyboard_hint() {
+        let mut keyboard = collection(ReportMetadata::Unavailable);
+        keyboard.keyboard = true;
+        (keyboard.usage_page, keyboard.usage) = (1, 6);
+        let mut api = HidApi {
+            devices: vec![keyboard],
+        };
+        assert_eq!(presence(&api), Presence::Keyboard);
+        api.devices.push(collection(ReportMetadata::Capabilities {
+            input_bytes: 66,
+            output_bytes: 66,
+            feature_bytes: 0,
+        }));
+        assert_eq!(presence(&api), Presence::Nia87);
+        api.devices.reverse();
+        assert_eq!(presence(&api), Presence::Nia87);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_descriptor_requires_one_top_level_vendor_collection_with_exact_reports() {
+        let keyboard = [0x05, 1, 0x09, 6, 0xa1, 1];
+        let vendor = [
+            0x06, 0x55, 0xff, 0x0a, 0x02, 0x02, 0xa1, 1, 0x85, 6, 0x75, 8, 0x95, 65, 0x81, 0, 0x91,
+            0, 0xc0,
+        ];
+        let mut device = collection(ReportMetadata::Descriptor(
+            [keyboard.as_slice(), &[0xc0], vendor.as_slice()].concat(),
+        ));
+        (device.usage_page, device.usage) = (1, 6);
+        device.keyboard = true;
+        assert!(matches_vendor_collection(&device));
+
+        for (index, value) in [(4, 1), (9, 5), (11, 7), (13, 64), (15, 1), (16, 0xb1)] {
+            let mut wrong = vendor;
+            wrong[index] = value;
+            device.reports = ReportMetadata::Descriptor(wrong.to_vec());
+            assert!(!matches_vendor_collection(&device), "changed byte {index}");
+        }
+        for wrong in [
+            [keyboard.as_slice(), vendor.as_slice(), &[0xc0]].concat(),
+            [vendor.as_slice(), &vendor[..8], &[0xc0]].concat(),
+            [&vendor[..18], &[0xb1, 0, 0xc0]].concat(),
+            vendor[..vendor.len() - 1].to_vec(),
+        ] {
+            device.reports = ReportMetadata::Descriptor(wrong);
+            assert!(!matches_vendor_collection(&device));
+        }
+    }
+}

@@ -60,8 +60,8 @@ backups and local macro names use the [normal-user data directory](docs/local-st
 - The native client supports the stock Nia87 over wired USB and its 2.4 GHz receiver.
   QMK/VIA, other keyboards and firmware flashing are outside this version.
 - [Bluetooth discovery](docs/iced-discovery-acceptance.md#bluetooth-discovery)
-  can detect an OS-visible keyboard and list HID metadata. Bluetooth configuration
-  reads and writes are unavailable.
+  recognizes the observed Nia87 Bluetooth HID collection and can list HID
+  metadata. Bluetooth configuration reads and writes are unavailable.
 - Fn system keys and Fn+Esc (factory reset) are protected from reassignment.
 - Diagnostic archives can be captured and exported in the UI; restoring a full
   archive is not a public feature. Historical recovery failures remain unresolved.

@@ -141,6 +141,7 @@ fn bluetooth_collection(device: &DeviceInfo) -> serde_json::Value {
         "usage_page": format!("{:04x}", device.usage_page()),
         "usage": format!("{:04x}", device.usage()),
         "keyboard": device.has_keyboard_collection(),
+        "nia87_vendor_collection": nia87::bluetooth::matches_vendor_collection(device),
         "reports": report_metadata(device.reports()),
     })
 }

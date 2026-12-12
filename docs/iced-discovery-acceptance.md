@@ -33,11 +33,12 @@ checks and the remaining physical verification.
 
 ## Bluetooth discovery
 
-If Windows or Linux exposes a Bluetooth keyboard and no configurable endpoint
-is available, the desktop suggests using the cable or 2.4 GHz receiver. This
-message applies to **any** Bluetooth keyboard. It does not identify a Nia87.
-If an earlier connection was lost, the desktop keeps its selection and edits.
-The receiver itself appears on the USB bus.
+When discovery finds the recognized Nia87 Bluetooth collection and no
+configurable USB endpoint is available, the desktop identifies the Nia87
+Bluetooth connection and suggests the cable or 2.4 GHz receiver for
+configuration. Other Bluetooth keyboards get the generic hint. If an earlier
+connection was lost, the desktop keeps its selection and edits. The receiver
+itself appears on the USB bus.
 
 To inspect Bluetooth HID metadata locally, run the following command once
 with the keyboard disconnected, then again after connecting it through the
@@ -61,9 +62,16 @@ An empty list means no Bluetooth HID entries were visible to this scan.
   output and feature lengths include the report ID byte when present, with a
   zero prefix for unnumbered reports. See Microsoft's
   [HIDP_CAPS reference](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/hidpi/ns-hidpi-_hidp_caps).
+- `nia87_vendor_collection` marks the Bluetooth HID identity `3151:4013` with
+  the observed `FF55:0202` vendor collection. Linux checks the report map for
+  report ID 6, 65 payload bytes each for input and output, and no feature report
+  in that collection. The displayed Linux usage can still be `0001:0006` for
+  the combined keyboard and vendor collections. The Windows match uses the
+  top-level vendor usage and 66-byte input and output capabilities, including
+  the report ID byte, with zero feature bytes.
 
-Neither a familiar VID/PID nor a matching report length establishes a Bluetooth
-configuration protocol. The Nia87 Bluetooth endpoint, board identity exchange,
-framing and timing still need hardware evidence. The CLI cannot enumerate
-separate Bluetooth LE GATT services. The existing Bluetooth sleep timers are
-settings edited through a supported connection.
+On the observed Linux connection, the OS also exposed Bluetooth LE service
+`FFF0` with `FFF1` for notifications and `FFF2` for writes. The CLI inventories
+HID metadata only. Physical Windows Bluetooth discovery, board identity
+exchange, command framing and timing still need hardware evidence.
+Configuration, including Bluetooth sleep timers, uses the USB cable or receiver.
