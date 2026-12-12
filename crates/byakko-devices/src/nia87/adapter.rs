@@ -8,7 +8,7 @@ use byakko_protocol::nia87::adapter::{draft_snapshot, from_snapshot, revision_sn
 use std::{collections::BTreeMap, path::Path};
 
 pub struct BoundNia87Adapter {
-    access: device::Access,
+    pub(super) access: device::Access,
     connection: std::sync::OnceLock<Result<(), String>>,
 }
 impl BoundNia87Adapter {

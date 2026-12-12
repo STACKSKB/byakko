@@ -17,6 +17,7 @@ use apply_error::keymap_apply_error;
 
 pub use access::Access;
 use access::Selection;
+pub(super) use access::WriteIdentity;
 pub use configuration::{apply_configuration, capture_configuration};
 pub use keymaps::{apply_keymaps, snapshot};
 pub use lighting::{HostLightingSession, apply_lighting, read_lighting};
@@ -27,7 +28,7 @@ pub use transport::{
     Availability, Candidate, Inventory, Target, TargetSelectionError, availability, candidates,
     descriptor, discover, inspect, open_expected, open_unique, select_candidate, transport_choices,
 };
-use transport::{FeatureSetter, Session, read_payload, transaction_lock};
+use transport::{FeatureSetter, Session, read_payload};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 use byakko_protocol::nia87::adapter::Snapshot;

@@ -22,6 +22,15 @@ pub struct Snapshot {
     pub function: Vec<[u8; 4]>,
 }
 
+impl Snapshot {
+    pub fn identity(&self) -> board::FirmwareProfile {
+        board::FirmwareProfile {
+            firmware: self.firmware,
+            profile: self.profile,
+        }
+    }
+}
+
 pub fn key_id(slot: usize) -> String {
     format!("slot-{slot:03}")
 }
@@ -244,10 +253,7 @@ fn validate_snapshot(snapshot: &Snapshot) -> Result<(), String> {
     {
         return Err("Unsupported Nia87 snapshot format or keymap size".into());
     }
-    if snapshot.firmware != 0x0100 || snapshot.profile != 0 {
-        return Err("Nia87 firmware/profile differs from validated 0x0100/profile 0".into());
-    }
-    Ok(())
+    snapshot.identity().validate()
 }
 
 pub fn from_snapshot(snapshot: &Snapshot) -> Result<State, String> {

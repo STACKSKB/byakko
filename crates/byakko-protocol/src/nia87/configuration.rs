@@ -10,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::adapter::Snapshot;
+use super::board::FirmwareProfile;
 use super::lighting::Lighting;
 use super::settings::Settings;
 
@@ -19,8 +20,8 @@ pub const ARCHIVE_FORMAT_ID: &str = "byakko-configuration-v1";
 const FORMAT: &str = "byakko-configuration";
 const VERSION: u32 = 1;
 const BOARD_ID: &str = "nia87";
-const FIRMWARE: u16 = 0x0100;
-const PROFILE: u8 = 0;
+const FIRMWARE: u16 = FirmwareProfile::SUPPORTED.firmware;
+const PROFILE: u8 = FirmwareProfile::SUPPORTED.profile;
 const MATRIX_LEN: usize = 128;
 const MACRO_SLOTS: usize = 50;
 const MACRO_LEN: usize = 256;

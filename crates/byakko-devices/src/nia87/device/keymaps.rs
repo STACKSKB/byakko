@@ -29,26 +29,22 @@ pub fn snapshot() -> Result<Snapshot> {
 
 pub(super) fn snapshot_with(selection: Selection<'_>) -> Result<Snapshot> {
     let session = Session::open_for(selection)?;
-    snapshot_on_device(session.device())
+    snapshot_on_device(selection, session.device())
 }
 
 pub(super) fn snapshot_unlocked(selection: Selection<'_>) -> Result<Snapshot> {
     let (_, device) = selection.open()?;
-    snapshot_on_device(&device)
+    snapshot_on_device(selection, &device)
 }
 
-pub(super) fn snapshot_on_device(device: &HidDevice) -> Result<Snapshot> {
-    let v = read_payload(device, 0x80, 0, 0)?;
-    let p = read_payload(device, 0x85, 0, 0)?;
-    if v[0] != 0x80 || p[0] != 0x85 {
-        return Err("Unrelated identity response; close other configurators".into());
-    }
-    let base = read_matrix(device, 0x89, p[1])?;
+pub(super) fn snapshot_on_device(selection: Selection<'_>, device: &HidDevice) -> Result<Snapshot> {
+    let identity = selection.read_identity(|opcode| read_payload(device, opcode, 0, 0))?;
+    let base = read_matrix(device, 0x89, identity.profile)?;
     let function = read_matrix(device, 0x90, 0)?;
     Ok(Snapshot {
         format_version: 1,
-        firmware: u16::from_le_bytes([v[1], v[2]]),
-        profile: p[1],
+        firmware: identity.firmware,
+        profile: identity.profile,
         base,
         function,
     })
@@ -109,12 +105,7 @@ pub(super) fn apply_keymaps_with(
         function,
     )
     .map_err(not_attempted)?;
-    if expected.firmware != 0x0100 || expected.profile != 0 {
-        return Err(not_attempted(
-            "Firmware/profile differs from validated Nia87 0x0100/profile 0; no keymap writes sent",
-        ));
-    }
-    let _lock = transaction_lock().map_err(not_attempted)?;
+    expected.identity().validate().map_err(not_attempted)?;
     let changes: Vec<_> = (0..126)
         .flat_map(|slot| {
             [
@@ -127,8 +118,9 @@ pub(super) fn apply_keymaps_with(
     if changes.is_empty() {
         return Ok(expected.clone());
     }
+    let session = Session::open_for_write(selection)?;
+    let device = session.device();
     let backup = save_json_backup(backup_dir, "keymaps-before", expected).map_err(not_attempted)?;
-    let (_, device) = selection.open().map_err(not_attempted)?;
     apply_with_recovery(
         &backup,
         || -> Result<Snapshot> {
@@ -139,18 +131,18 @@ pub(super) fn apply_keymaps_with(
                 if is_fn {
                     continue;
                 }
-                write_binding(&device, false, expected.profile, slot, new)
+                write_binding(device, false, expected.profile, slot, new)
                     .map_err(|error| after_prior_setter(error, prior_setter_sent))?;
                 prior_setter_sent = true;
             }
             for &(is_fn, slot, _, new) in &changes {
                 if is_fn {
-                    write_binding(&device, true, 0, slot, new)
+                    write_binding(device, true, 0, slot, new)
                         .map_err(|error| after_prior_setter(error, prior_setter_sent))?;
                     prior_setter_sent = true;
                 }
             }
-            let actual = snapshot_on_device(&device)?;
+            let actual = snapshot_on_device(selection, device)?;
             if actual.base != base
                 || actual.function != function
                 || actual.firmware != expected.firmware
@@ -196,10 +188,10 @@ pub(super) fn apply_keymaps_with(
                 )
                 .map_err(|error| RestoreFailure::Unverified(error.into()))?;
                 for slot in slots {
-                    write_binding(&device, is_fn, profile, slot, original[slot])?;
+                    write_binding(device, is_fn, profile, slot, original[slot])?;
                 }
             }
-            if snapshot_on_device(&device)? != *expected {
+            if snapshot_on_device(selection, device)? != *expected {
                 return Err(RestoreFailure::Mismatch(
                     "restored data could not be verified",
                 ));

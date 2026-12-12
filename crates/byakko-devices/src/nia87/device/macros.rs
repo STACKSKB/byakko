@@ -3,7 +3,7 @@ use super::transaction::{
     VerifiedStep, after_prior_setter, apply_roundtrip, pacing, save_json_backup,
 };
 use super::transport::FeatureSetter;
-use super::{HidDevice, Result, Selection, Session, read_payload, transaction_lock};
+use super::{HidDevice, Result, Selection, Session, read_payload};
 use serde_json;
 pub fn read_macro(slot: u8) -> Result<Vec<u8>> {
     read_macro_with(Selection::Unique, slot)
@@ -114,32 +114,32 @@ pub(super) fn apply_macro_validated_with(
     new_macro: &byakko_protocol::nia87::macros::Macro,
     backup_dir: &std::path::Path,
 ) -> ApplyResult<Vec<u8>> {
-    let _lock = transaction_lock().map_err(not_attempted)?;
     let target = byakko_protocol::nia87::macros::encode(new_macro).map_err(not_attempted)?;
     let expected = before.as_bytes();
     if target == expected {
         return Ok(target);
     }
+    let session = Session::open_for_write(selection)?;
+    let device = session.device();
     let backup = save_json_backup(
         backup_dir,
         &format!("macro-{slot}-before"),
         &serde_json::json!({"slot":slot,"bytes":expected}),
     )
     .map_err(not_attempted)?;
-    let (_, device) = selection.open().map_err(not_attempted)?;
     apply_roundtrip(
         &backup,
         VerifiedStep {
-            write: || write_macro_bytes(&device, slot, &target),
+            write: || write_macro_bytes(device, slot, &target),
             matches: |actual: &Vec<u8>| *actual == target,
             mismatch: "Macro readback mismatch",
         },
         VerifiedStep {
-            write: || write_macro_bytes(&device, slot, expected),
+            write: || write_macro_bytes(device, slot, expected),
             matches: |actual: &Vec<u8>| actual == expected,
             mismatch: "macro restoration mismatch",
         },
-        || read_macro_on_device(&device, slot),
+        || read_macro_on_device(device, slot),
         macro_apply_error,
     )
 }

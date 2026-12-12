@@ -31,17 +31,16 @@ pub(super) fn capture_selected(
     progress: impl FnMut(usize, usize),
 ) -> Result<byakko_protocol::nia87::configuration::Configuration> {
     let session = Session::open_for(selection)?;
-    capture_configuration_on_device(session.device(), progress)
+    capture_configuration_on_device(selection, session.device(), progress)
 }
 
 fn capture_configuration_on_device(
+    selection: Selection<'_>,
     device: &HidDevice,
     mut progress: impl FnMut(usize, usize),
 ) -> Result<byakko_protocol::nia87::configuration::Configuration> {
-    let keymaps = snapshot_on_device(device)?;
-    if keymaps.firmware != 0x0100 || keymaps.profile != 0 {
-        return Err("Configuration capture requires firmware 0x0100, profile 0".into());
-    }
+    let keymaps = snapshot_on_device(selection, device)?;
+    keymaps.identity().validate()?;
     let lighting = read_lighting_on_device(device)?;
     let settings = read_settings_on_device(device)?;
     let picture = read_picture_on_device(device)?;
@@ -87,7 +86,7 @@ pub(super) fn apply_configuration_selected(
     if expected == target {
         return Ok(expected.clone());
     }
-    let session = Session::open_for(selection).map_err(not_attempted)?;
+    let session = Session::open_for_write(selection)?;
     let device = session.device();
     let encoded = byakko_protocol::nia87::configuration::encode(expected).map_err(not_attempted)?;
     let backup =
@@ -100,7 +99,7 @@ pub(super) fn apply_configuration_selected(
         progress("Writing reviewed configuration changes");
         write_configuration_changes(device, expected, target, &plan, &mut setter_started)?;
         progress("Verifying complete configuration");
-        let actual = capture_configuration_on_device(device, |_, _| {})?;
+        let actual = capture_configuration_on_device(selection, device, |_, _| {})?;
         if &actual != target {
             mismatched_readback = Some(actual);
             return Err("Complete configuration readback mismatch".into());
@@ -165,7 +164,7 @@ fn recover_configuration(
     // Remove new bindings first, then restore their macro contents. Reread
     // between layers to detect a setter's unexpected effect on the other map.
     for function in [true, false] {
-        let observed = match snapshot_on_device(device) {
+        let observed = match snapshot_on_device(selection, device) {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
                 attempt(
@@ -267,12 +266,13 @@ fn recover_configuration(
     }
     // A transient write error may still have delivered its packet. Only full
     // readback establishes recovery; do not skip it after an individual error.
-    let first = capture_configuration_on_device(device, |_, _| {}).map_err(|e| e.to_string());
+    let first =
+        capture_configuration_on_device(selection, device, |_, _| {}).map_err(|e| e.to_string());
     let verified = crate::nia87::recovery_verification::verify(original, first, || {
         // An aborted Windows feature request can leave this handle unusable.
         // Reopen only for readback under the same lock, never to retry setters.
         let (_, fresh) = selection.open().map_err(|e| e.to_string())?;
-        capture_configuration_on_device(&fresh, |_, _| {}).map_err(|e| e.to_string())
+        capture_configuration_on_device(selection, &fresh, |_, _| {}).map_err(|e| e.to_string())
     });
     let section_failures = failures.join("; ");
     match verified {

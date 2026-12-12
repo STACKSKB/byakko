@@ -1,5 +1,44 @@
 //! Nia87 physical slots derived from our observed, vendor-default-checked base map.
 //! This table is invariant under subsequent key remapping.
+
+/// The active profile selects the base matrix. Preserve both observed values
+/// for diagnostic snapshots even when this board cannot be configured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirmwareProfile {
+    pub firmware: u16,
+    pub profile: u8,
+}
+
+impl FirmwareProfile {
+    pub const SUPPORTED: Self = Self {
+        firmware: 0x0100,
+        profile: 0,
+    };
+
+    pub fn decode(version: &[u8; 64], profile: &[u8; 64]) -> Result<Self, String> {
+        if version[0] != 0x80 || profile[0] != 0x85 {
+            return Err("Unexpected Nia87 firmware or profile response".into());
+        }
+        Ok(Self {
+            firmware: u16::from_le_bytes([version[1], version[2]]),
+            profile: profile[1],
+        })
+    }
+
+    pub fn validate(self) -> Result<(), String> {
+        if self != Self::SUPPORTED {
+            return Err(format!(
+                "Unsupported Nia87 firmware 0x{:04x}, profile {}. Expected firmware 0x{:04x}, profile {}.",
+                self.firmware,
+                self.profile,
+                Self::SUPPORTED.firmware,
+                Self::SUPPORTED.profile
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn slot_for_usage(usage: u8) -> Option<usize> {
     match usage {
         0x29 => Some(0),
@@ -127,6 +166,25 @@ pub const FN_SYSTEM_SLOTS: [usize; 21] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_requires_both_matching_replies_and_preserves_unknown_values() {
+        let mut version = [0; 64];
+        version[..3].copy_from_slice(&[0x80, 0x00, 0x01]);
+        let mut profile = [0; 64];
+        profile[0] = 0x85;
+        let observed = FirmwareProfile::decode(&version, &profile).unwrap();
+        assert_eq!(observed, FirmwareProfile::SUPPORTED);
+        assert!(observed.validate().is_ok());
+        assert!(FirmwareProfile::decode(&profile, &profile).is_err());
+        assert!(FirmwareProfile::decode(&version, &version).is_err());
+        version[1] = 0x23;
+        profile[1] = 7;
+        let unknown = FirmwareProfile::decode(&version, &profile).unwrap();
+        assert_eq!(unknown.firmware, 0x0123);
+        assert_eq!(unknown.profile, 7);
+        assert!(unknown.validate().is_err());
+    }
 
     #[test]
     fn keymap_mask_preserves_iso_positions_but_protects_fn_and_empty_slots() {

@@ -4,6 +4,7 @@ use super::transaction::{
 };
 use super::*;
 use byakko_core::contract::{ApplyFailure, Recovery};
+use byakko_protocol::nia87::board::FirmwareProfile;
 use byakko_protocol::nia87::host_adapter::{
     lighting_matches_report, lighting_restore_report, submitted_lighting,
 };
@@ -46,12 +47,12 @@ impl HostLightingSession {
         if !matches!(desired.effect_id, 20..=22) {
             return Err(not_attempted("Host lighting requires screen or music mode"));
         }
-        let session = Session::open_for(selection).map_err(not_attempted)?;
-        if session.device().product_id() == 0x4011 {
+        if selection.is_receiver() {
             return Err(not_attempted(
                 "Host lighting over the Nia87 receiver is not verified",
             ));
         }
+        let session = Session::open_for_write(selection)?;
         let active = apply_lighting_on_device(
             session.device(),
             expected,
@@ -175,7 +176,7 @@ pub(super) fn apply_lighting_with(
     setting: &byakko_protocol::nia87::lighting::LightingSetting,
     backup_dir: &std::path::Path,
 ) -> ApplyResult<byakko_protocol::nia87::lighting::Lighting> {
-    let session = Session::open_for(selection).map_err(not_attempted)?;
+    let session = Session::open_for_write(selection)?;
     apply_lighting_on_device(
         session.device(),
         expected,
@@ -209,8 +210,8 @@ fn apply_lighting_on_device(
         "lighting-before",
         &serde_json::json!({
             "format_version": 1,
-            "firmware": 0x0100,
-            "profile": 0,
+            "firmware": FirmwareProfile::SUPPORTED.firmware,
+            "profile": FirmwareProfile::SUPPORTED.profile,
             "before": expected,
             "target_report": target.as_slice(),
         }),

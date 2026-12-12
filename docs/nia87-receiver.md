@@ -42,6 +42,14 @@ the relay wait, not to an arbitrary firmware response guarantee.
 
 ## Writes and evidence
 
+Native configuration requires firmware `0x0100` and active profile 0 on both
+the cable and receiver. Keymap and archive reads supply this evidence. If a
+client starts with another feature, its first save reads firmware (`80`) and
+profile (`85`) on the selected handle before creating a backup or sending
+setters. An unsupported or unreadable identity blocks the save. Keymap
+observations replace this evidence, and a reset or profile notification
+invalidates it. A new connection starts with no cached identity.
+
 Before each feature write, Byakko saves the cached feature before-image and follows
 the established feature pacing. Keymap, macro and settings writes get one
 feature readback. Ordinary global-lighting and per-key picture setters finish

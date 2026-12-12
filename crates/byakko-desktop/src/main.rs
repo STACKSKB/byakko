@@ -56,8 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let id = candidate.identity().discovery_id();
                     let target = nia87::device::Target::from_candidate(candidate)
                         .map_err(|error| error.to_string())?;
-                    let mut listener = nia87::notifications::Listener::open(&candidate.identity())
-                        .map_err(|error| {
+                    let adapter = BoundNia87Adapter::new(target);
+                    let mut listener =
+                        nia87::notifications::Listener::open(&adapter).map_err(|error| {
                             #[cfg(target_os = "linux")]
                             if error
                                 .downcast_ref::<std::io::Error>()
@@ -67,7 +68,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             error.to_string()
                         });
-                    let adapter = BoundNia87Adapter::new(target);
                     let worker = Executor::spawn(adapter, backups.clone())
                         .and_then(|worker| {
                             worker.with_notifications(move |timeout| match &mut listener {

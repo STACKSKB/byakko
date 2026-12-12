@@ -1,16 +1,41 @@
 use super::*;
+use byakko_protocol::nia87::board::FirmwareProfile;
+use std::sync::{Arc, Mutex};
+
+type IdentityRead = std::result::Result<FirmwareProfile, String>;
+
+/// Shared only by handles for one selected connection. An explicit reconnect
+/// starts empty, even if the OS has reused the same path.
+#[derive(Clone, Debug, Default)]
+pub(in crate::nia87) struct WriteIdentity {
+    observed: Arc<Mutex<Option<IdentityRead>>>,
+}
+
+impl WriteIdentity {
+    fn observation(&self) -> std::sync::MutexGuard<'_, Option<IdentityRead>> {
+        self.observed.lock().expect("Nia87 identity")
+    }
+
+    pub(in crate::nia87) fn invalidate(&self) {
+        *self.observation() = None;
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Selection<'a> {
     Unique,
-    Expected(&'a Target),
+    Expected(&'a Access),
 }
 
 impl Selection<'_> {
+    pub(super) fn is_receiver(self) -> bool {
+        matches!(self, Self::Expected(access) if access.target.product_id() == 0x4011)
+    }
+
     pub(super) fn open(self) -> Result<(Candidate, HidDevice)> {
         let opened = match self {
             Self::Unique => open_unique(),
-            Self::Expected(target) => open_expected(target),
+            Self::Expected(access) => open_expected(&access.target),
         }?;
         self.validate_product(opened.0.pid)?;
         Ok(opened)
@@ -22,17 +47,61 @@ impl Selection<'_> {
         }
         Ok(())
     }
+
+    /// A normal keymap read or readback always observes the current profile.
+    /// Replace older evidence even if this observation fails or later matrix
+    /// pages cannot be read.
+    pub(super) fn read_identity(self, read: impl FnMut(u8) -> Result<[u8; 64]>) -> IdentityRead {
+        match self {
+            Self::Unique => read_identity(read),
+            Self::Expected(access) => {
+                let mut cached = access.identity.observation();
+                let observed = read_identity(read);
+                *cached = Some(observed.clone());
+                observed
+            }
+        }
+    }
+
+    /// A feature-only client can submit a save without ever reading keymaps.
+    /// Obtain missing evidence on the already selected write handle.
+    pub(super) fn validate_write(
+        self,
+        read: impl FnMut(u8) -> Result<[u8; 64]>,
+    ) -> ApplyResult<()> {
+        let observed = match self {
+            Self::Unique => read_identity(read),
+            Self::Expected(access) => access
+                .identity
+                .observation()
+                .get_or_insert_with(|| read_identity(read))
+                .clone(),
+        };
+        observed
+            .and_then(FirmwareProfile::validate)
+            .map_err(apply_error::not_attempted)
+    }
+}
+
+fn read_identity(mut read: impl FnMut(u8) -> Result<[u8; 64]>) -> IdentityRead {
+    let firmware = read(0x80).map_err(|error| error.to_string())?;
+    let profile = read(0x85).map_err(|error| error.to_string())?;
+    FirmwareProfile::decode(&firmware, &profile)
 }
 
 /// Immutable selected HID collection shared by adapters and feature reads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Access {
-    target: Target,
+    pub(in crate::nia87) target: Target,
+    pub(in crate::nia87) identity: WriteIdentity,
 }
 
 impl Access {
     pub(crate) fn bound(target: Target) -> Self {
-        Self { target }
+        Self {
+            target,
+            identity: WriteIdentity::default(),
+        }
     }
 
     /// Explicit synchronous connection for native research clients. Receiver
@@ -45,13 +114,13 @@ impl Access {
     }
 
     fn selection(&self) -> Selection<'_> {
-        Selection::Expected(&self.target)
+        Selection::Expected(self)
     }
 
     /// Receiver PID is shared by other boards. Establish the selected board
     /// once when attaching the executor, rather than preflighting each feature.
     pub(crate) fn validate_connection(&self) -> Result<()> {
-        if self.target.product_id() != 0x4011 {
+        if !self.selection().is_receiver() {
             return Ok(());
         }
         let session = Session::open_for(self.selection())?;
@@ -59,6 +128,7 @@ impl Access {
         byakko_protocol::nia87::receiver::validate_board_identity(&reply)?;
         Ok(())
     }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         keymaps::snapshot_with(self.selection())
     }
@@ -189,6 +259,23 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use byakko_core::contract::Recovery;
+
+    fn selected(pid: u16) -> Access {
+        let target = Target::from_candidate(&Candidate {
+            path: "selected-collection".into(),
+            physical_device: None,
+            vid: 0x3151,
+            pid,
+            interface: 2,
+            usage_page: 0xffff,
+            usage: 2,
+            manufacturer: None,
+            product: None,
+        })
+        .unwrap();
+        Access::bound(target)
+    }
 
     #[test]
     fn unbound_receiver_access_requires_explicit_board_validation() {
@@ -198,22 +285,121 @@ mod tests {
             Some(&TargetSelectionError::ReceiverSelectionRequired)
         );
         assert!(Selection::Unique.validate_product(0x4015).is_ok());
-        let target = Target::from_candidate(&Candidate {
-            path: "selected-receiver".into(),
-            physical_device: None,
-            vid: 0x3151,
-            pid: 0x4011,
-            interface: 2,
-            usage_page: 0xffff,
-            usage: 2,
-            manufacturer: None,
-            product: None,
-        })
-        .unwrap();
-        assert!(
-            Selection::Expected(&target)
-                .validate_product(0x4011)
-                .is_ok()
+        let receiver = selected(0x4011);
+        assert!(receiver.selection().validate_product(0x4011).is_ok());
+        assert!(receiver.selection().is_receiver());
+    }
+
+    fn reply(opcode: u8, firmware: u16, profile: u8) -> Result<[u8; 64]> {
+        let mut response = [0; 64];
+        response[0] = opcode;
+        match opcode {
+            0x80 => response[1..3].copy_from_slice(&firmware.to_le_bytes()),
+            0x85 => response[1] = profile,
+            _ => panic!("unexpected identity request {opcode:02x}"),
+        }
+        Ok(response)
+    }
+
+    #[test]
+    fn feature_first_write_checks_once_and_a_reconnect_cannot_inherit_approval() {
+        for pid in [0x4015, 0x4011] {
+            let access = selected(pid);
+            let mut calls = Vec::new();
+            for handle in [&access, &access.clone()] {
+                handle
+                    .selection()
+                    .validate_write(|opcode| {
+                        calls.push(opcode);
+                        reply(opcode, 0x0100, 0)
+                    })
+                    .unwrap();
+            }
+            assert_eq!(calls, [0x80, 0x85]);
+
+            for (firmware, profile) in [(0x0101, 0), (0x0100, 1)] {
+                let reconnected = selected(pid);
+                let error = reconnected
+                    .selection()
+                    .validate_write(|opcode| reply(opcode, firmware, profile))
+                    .unwrap_err();
+                assert_eq!(error.recovery, Recovery::NotAttempted);
+                assert_eq!(
+                    reconnected
+                        .selection()
+                        .validate_write(|_| panic!("repeated rejected identity"))
+                        .unwrap_err(),
+                    error
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keymap_observation_supplies_and_revokes_write_permission() {
+        let access = selected(0x4015);
+        let selection = access.selection();
+        let supported = |opcode| reply(opcode, 0x0100, 0);
+        selection.read_identity(supported).unwrap();
+        selection
+            .validate_write(|_| panic!("duplicate keymap preflight"))
+            .unwrap();
+
+        // A profile change is evidence even if projection rejects the snapshot.
+        let observed = selection
+            .read_identity(|opcode| reply(opcode, 0x0100, 2))
+            .unwrap();
+        assert_eq!(observed.profile, 2);
+        assert_eq!(
+            selection
+                .validate_write(|_| panic!("ignored observed profile"))
+                .unwrap_err()
+                .recovery,
+            Recovery::NotAttempted
         );
+
+        selection.read_identity(supported).unwrap();
+        access.identity.invalidate();
+        let mut calls = Vec::new();
+        let failure = selection
+            .validate_write(|opcode| {
+                calls.push(opcode);
+                reply(opcode, 0x0100, 1)
+            })
+            .unwrap_err();
+        assert_eq!(calls, [0x80, 0x85]);
+        assert_eq!(failure.recovery, Recovery::NotAttempted);
+    }
+
+    #[test]
+    fn failed_observation_cannot_reuse_an_earlier_supported_identity() {
+        let access = selected(0x4015);
+        let selection = access.selection();
+        for failed in [0x80, 0x85] {
+            selection
+                .validate_write(|opcode| reply(opcode, 0x0100, 0))
+                .unwrap();
+            assert!(
+                selection
+                    .read_identity(|opcode| {
+                        if opcode == failed {
+                            return Err("unreadable response".into());
+                        }
+                        reply(opcode, 0x0100, 0)
+                    })
+                    .is_err()
+            );
+            let error = selection
+                .validate_write(|_| panic!("unexpected retry"))
+                .unwrap_err();
+            assert_eq!(error.recovery, Recovery::NotAttempted);
+            selection
+                .read_identity(|opcode| reply(opcode, 0x0100, 0))
+                .unwrap();
+        }
+        let error = Selection::Unique
+            .validate_write(|_| Ok([0; 64]))
+            .unwrap_err();
+        assert_eq!(error.recovery, Recovery::NotAttempted);
     }
 }

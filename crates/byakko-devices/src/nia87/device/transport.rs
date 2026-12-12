@@ -78,8 +78,12 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn identity(&self) -> &Identity {
+        self.inner.identity()
+    }
+
     pub fn product_id(&self) -> u16 {
-        self.inner.identity().product_id
+        self.identity().product_id
     }
 
     pub fn from_candidate(
@@ -633,6 +637,12 @@ impl Session {
         Self::open_locked(transaction_lock()?, || {
             selection.open().map(|(_, device)| device)
         })
+    }
+
+    pub(super) fn open_for_write(selection: super::Selection<'_>) -> super::ApplyResult<Self> {
+        let session = Self::open_for(selection).map_err(super::apply_error::not_attempted)?;
+        selection.validate_write(|opcode| read_payload(session.device(), opcode, 0, 0))?;
+        Ok(session)
     }
 
     fn open_locked(lock: std::fs::File, open: impl FnOnce() -> Result<HidDevice>) -> Result<Self> {

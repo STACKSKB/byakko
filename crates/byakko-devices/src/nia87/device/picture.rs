@@ -77,6 +77,7 @@ pub(super) fn apply_picture_with(
     }
     let reports = byakko_protocol::nia87::lighting::user_picture_write_reports(desired)
         .map_err(not_attempted)?;
+    let session = Session::open_for_write(selection)?;
     let backup = save_json_backup(
         backup_dir,
         "picture-before",
@@ -88,7 +89,6 @@ pub(super) fn apply_picture_with(
         }),
     )
     .map_err(not_attempted)?;
-    let session = Session::open_for(selection).map_err(not_attempted)?;
     let device = session.device();
     submit_picture_reports(
         &reports,

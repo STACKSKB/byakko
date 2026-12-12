@@ -1,20 +1,20 @@
 //! Selected-keyboard onboard notifications, received without feature polling.
-use crate::hid::{
-    self, Bus, HidApi, InputDevice,
-    selection::{Identity, same_path},
-};
+use super::{BoundNia87Adapter, device::WriteIdentity};
+use crate::hid::{self, Bus, HidApi, InputDevice, selection::same_path};
 use byakko_core::contract::DeviceChange;
 use byakko_protocol::nia87::notifications;
 use std::time::Duration;
 
 pub struct Listener {
     input: InputDevice,
+    identity: WriteIdentity,
 }
 
 impl Listener {
     /// Select the sibling input collection by its physical USB ancestor.
     /// Never infer a sibling path or choose an arbitrary matching keyboard.
-    pub fn open(selected: &Identity) -> hid::Result<Self> {
+    pub fn open(adapter: &BoundNia87Adapter) -> hid::Result<Self> {
+        let selected = adapter.access.target.identity();
         if selected.bus != Bus::Usb
             || selected.vendor_id != 0x3151
             || !matches!(selected.product_id, 0x4011 | 0x4015)
@@ -59,17 +59,22 @@ impl Listener {
         }
         Ok(Self {
             input: InputDevice::open(sibling)?,
+            identity: adapter.access.identity.clone(),
         })
     }
 
     /// Wait at most 100 ms, allowing the owner to stop or switch connections.
     /// This receives an outstanding input report; it does not query firmware.
     pub fn read_timeout(&mut self, timeout: Duration) -> hid::Result<Option<DeviceChange>> {
-        self.input.read_timeout(timeout).map(|report| {
-            report.and_then(|report| {
-                let (report_id, payload) = report.split_first()?;
-                notifications::decode(*report_id, payload)
-            })
-        })
+        let change = self.input.read_timeout(timeout)?.and_then(|report| {
+            let (report_id, payload) = report.split_first()?;
+            notifications::decode(*report_id, payload)
+        });
+        if change == Some(DeviceChange::Configuration) {
+            // Reset/profile changes can invalidate the active matrix before
+            // the coalesced keymap observation reaches the worker.
+            self.identity.invalidate();
+        }
+        Ok(change)
     }
 }

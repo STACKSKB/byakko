@@ -43,7 +43,6 @@ pub(super) fn apply_setting_with(
     backup_dir: &std::path::Path,
 ) -> ApplyResult<byakko_protocol::nia87::settings::Settings> {
     use byakko_protocol::nia87::settings::SettingPlan;
-    let _lock = transaction_lock().map_err(not_attempted)?;
     let SettingPlan {
         target,
         report,
@@ -52,7 +51,8 @@ pub(super) fn apply_setting_with(
     if &target == expected {
         return Ok(target);
     }
-    let (_, device) = selection.open().map_err(not_attempted)?;
+    let session = Session::open_for_write(selection)?;
+    let device = session.device();
     let backup = save_json_backup(
         backup_dir,
         "settings-before",
@@ -78,7 +78,7 @@ pub(super) fn apply_setting_with(
             matches: |actual: &byakko_protocol::nia87::settings::Settings| actual == expected,
             mismatch: "Settings restoration mismatch",
         },
-        || read_settings_on_device(&device),
+        || read_settings_on_device(device),
         settings_apply_error,
     )
 }
