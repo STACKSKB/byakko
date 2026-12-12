@@ -4,11 +4,12 @@ use byakko_core::{
 };
 use byakko_devices::{
     Executor,
+    hid::{DeviceInfo, HidApi, ReportMetadata},
     nia87::{self, BoundNia87Adapter},
 };
 use std::{path::PathBuf, time::Duration};
 
-const USAGE: &str = "byakko-cli [--demo] <devices|describe|read|plan-keymap FILE|apply-keymap FILE|list-macros|read-macro SLOT|plan-macro FILE|apply-macro FILE|assign-macro SLOT LAYER KEY BINDING|read-lighting|read-picture|read-settings|plan-lighting FILE|apply-lighting FILE|plan-picture FILE|apply-picture FILE|plan-settings FILE|apply-settings FILE|capture-archive NEW_FILE|compare-archives BEFORE TARGET>";
+const USAGE: &str = "byakko-cli [--demo] <devices [--bluetooth]|describe|read|plan-keymap FILE|apply-keymap FILE|list-macros|read-macro SLOT|plan-macro FILE|apply-macro FILE|assign-macro SLOT LAYER KEY BINDING|read-lighting|read-picture|read-settings|plan-lighting FILE|apply-lighting FILE|plan-picture FILE|apply-picture FILE|plan-settings FILE|apply-settings FILE|capture-archive NEW_FILE|compare-archives BEFORE TARGET>";
 
 #[derive(Debug, PartialEq)]
 enum Feature {
@@ -26,6 +27,7 @@ enum Command {
         target: PathBuf,
     },
     Devices,
+    BluetoothDevices,
     Describe,
     Read,
     Keymap {
@@ -66,6 +68,7 @@ fn parse(arguments: &[String]) -> Result<(bool, Command), String> {
             target: target.into(),
         },
         [name] if name == "devices" => Command::Devices,
+        [name, flag] if name == "devices" && flag == "--bluetooth" => Command::BluetoothDevices,
         [name] if name == "describe" => Command::Describe,
         [name] if name == "read" => Command::Read,
         [name] if name == "read-lighting" => Command::ReadFeature(Feature::Lighting),
@@ -111,11 +114,42 @@ fn parse(arguments: &[String]) -> Result<(bool, Command), String> {
     Ok((demo, command))
 }
 
+fn report_metadata(reports: &ReportMetadata) -> serde_json::Value {
+    match reports {
+        ReportMetadata::Descriptor(bytes) => serde_json::json!({
+            "descriptor_hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+        }),
+        ReportMetadata::Capabilities {
+            input_bytes,
+            output_bytes,
+            feature_bytes,
+        } => serde_json::json!({
+            "max_input_bytes": input_bytes,
+            "max_output_bytes": output_bytes,
+            "max_feature_bytes": feature_bytes,
+        }),
+        ReportMetadata::Unavailable => serde_json::Value::Null,
+    }
+}
+
+// Keep device paths, pairing names and radio addresses out of the diagnostic.
+fn bluetooth_collection(device: &DeviceInfo) -> serde_json::Value {
+    serde_json::json!({
+        "bus": "Bluetooth",
+        "vid": format!("{:04x}", device.vendor_id()),
+        "pid": format!("{:04x}", device.product_id()),
+        "usage_page": format!("{:04x}", device.usage_page()),
+        "usage": format!("{:04x}", device.usage()),
+        "keyboard": device.has_keyboard_collection(),
+        "reports": report_metadata(device.reports()),
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (demo, command) = parse(&std::env::args().skip(1).collect::<Vec<_>>())?;
     if command == Command::Help {
         println!(
-            "Usage: {USAGE}\n\nRead returns JSON. Edit its bindings while retaining its revision, then plan-keymap and apply-keymap. Apply uses the cached before-image and native pacing. Keymap, macro and settings verify one readback; lighting and picture report transport acceptance. Settings files must change one scalar. --demo never opens hardware."
+            "Usage: {USAGE}\n\nRead returns JSON. Edit its bindings while retaining its revision, then plan-keymap and apply-keymap. Apply uses the cached before-image and native pacing. Keymap, macro and settings verify one readback; lighting and picture report transport acceptance. Settings files must change one scalar. devices --bluetooth lists OS-visible Bluetooth HID metadata without sending reports. --demo never opens hardware."
         );
         return Ok(());
     }
@@ -130,6 +164,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &before, &target
             )?)?
         );
+        return Ok(());
+    }
+    if command == Command::BluetoothDevices {
+        let collections = if demo {
+            Vec::new()
+        } else {
+            let api = HidApi::new().map_err(|error| error.to_string())?;
+            api.bluetooth_devices().map(bluetooth_collection).collect()
+        };
+        println!("{}", serde_json::to_string_pretty(&collections)?);
         return Ok(());
     }
     if command == Command::Devices {
@@ -368,6 +412,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bluetooth_inventory_is_a_separate_metadata_only_command() {
+        for (args, demo) in [
+            (vec!["devices", "--bluetooth"], false),
+            (vec!["--demo", "devices", "--bluetooth"], true),
+        ] {
+            let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            assert_eq!(parse(&args), Ok((demo, Command::BluetoothDevices)));
+        }
+        assert!(parse(&["read".into(), "--bluetooth".into()]).is_err());
+        assert!(parse(&["devices".into(), "--bluetooth".into(), "extra".into()]).is_err());
+    }
+
+    #[test]
+    fn report_maps_preserve_bytes_and_distinguish_zero_from_unavailable() {
+        assert_eq!(
+            report_metadata(&ReportMetadata::Descriptor(vec![6, 255, 0]))["descriptor_hex"],
+            "06 ff 00"
+        );
+        let caps = ReportMetadata::Capabilities {
+            input_bytes: 8,
+            output_bytes: 2,
+            feature_bytes: 0,
+        };
+        assert_eq!(
+            report_metadata(&caps),
+            serde_json::json!({
+                "max_input_bytes": 8, "max_output_bytes": 2, "max_feature_bytes": 0
+            })
+        );
+        assert!(report_metadata(&ReportMetadata::Unavailable).is_null());
+    }
+
     #[test]
     fn parsing_is_closed_and_does_not_load_files() {
         let args = ["--demo", "plan-keymap", "not-yet-created.json"].map(str::to_owned);

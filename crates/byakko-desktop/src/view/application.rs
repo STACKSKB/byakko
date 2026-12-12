@@ -992,7 +992,10 @@ pub(crate) fn notice(input: View<'_>) -> Option<String> {
         return Some("Waiting for the operation before closing…".into());
     }
     match input.presence {
-        Availability::Missing => {
+        Availability::BluetoothKeyboard if input.selected_transport.is_none() => {
+            return Some("Bluetooth keyboard detected. Configure the Nia87 over USB or its 2.4 GHz receiver.".into());
+        }
+        Availability::Missing | Availability::BluetoothKeyboard => {
             return Some(if input.selected_transport.is_some() {
                 "Keyboard disconnected. Edits kept.".into()
             } else {

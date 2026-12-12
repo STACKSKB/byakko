@@ -16,9 +16,10 @@ fn endpoint(candidate: &nia87::device::Candidate) -> Endpoint {
     }
 }
 
-fn inventory(availability: nia87::device::Availability) -> Availability {
+fn inventory(scan: nia87::device::Inventory) -> Availability {
     use nia87::device::Availability as Native;
-    match availability {
+    match scan.configuration {
+        Native::Unavailable if scan.bluetooth_keyboard => Availability::BluetoothKeyboard,
         Native::Unavailable => Availability::Missing,
         Native::Available(candidate) => Availability::Ready(endpoint(&candidate)),
         Native::Ambiguous(candidates) => match nia87::device::transport_choices(&candidates) {
@@ -43,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let backups = data.join("backups");
             config.appearance = byakko_devices::storage::appearance::load(&data);
             config.data_directory = Some(data);
-            let discovery = Discovery::spawn(|| inventory(nia87::device::availability()))?;
+            let discovery = Discovery::spawn(|| inventory(nia87::device::discover()))?;
             byakko_desktop::run(
                 nia87::application::session()?,
                 config,
@@ -105,6 +106,25 @@ mod tests {
     use super::*;
     use nia87::device::{Availability as Native, Candidate};
 
+    fn with_bluetooth(configuration: Native) -> Availability {
+        inventory(nia87::device::Inventory {
+            configuration,
+            bluetooth_keyboard: true,
+        })
+    }
+
+    #[test]
+    fn bluetooth_presence_is_only_a_hint_when_no_configurable_endpoint_exists() {
+        assert_eq!(
+            with_bluetooth(Native::Unavailable),
+            Availability::BluetoothKeyboard
+        );
+        assert_eq!(
+            with_bluetooth(Native::EnumerationFailed("failed".into())),
+            Availability::Error("failed".into())
+        );
+    }
+
     #[test]
     fn desktop_choices_label_the_exact_endpoints_in_either_order() {
         let wired = Candidate {
@@ -133,16 +153,16 @@ mod tests {
             label: "2.4 GHz receiver",
         };
         assert_eq!(
-            inventory(Native::Available(wired.clone())),
+            with_bluetooth(Native::Available(wired.clone())),
             Availability::Ready(usb.clone())
         );
         assert_eq!(
-            inventory(Native::Available(receiver.clone())),
+            with_bluetooth(Native::Available(receiver.clone())),
             Availability::Ready(radio.clone())
         );
         for candidates in [vec![wired.clone(), receiver.clone()], vec![receiver, wired]] {
             assert_eq!(
-                inventory(Native::Ambiguous(candidates)),
+                with_bluetooth(Native::Ambiguous(candidates)),
                 Availability::Choices {
                     wired: usb.clone(),
                     receiver: radio.clone()

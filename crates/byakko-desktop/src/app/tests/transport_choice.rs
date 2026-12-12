@@ -9,6 +9,30 @@ fn choices() -> Availability {
 }
 
 #[test]
+fn bluetooth_keyboard_is_informational_and_cannot_replace_a_pinned_target() {
+    let mut h = DiscoveryApp::new(false);
+    h.observe(Availability::BluetoothKeyboard);
+    assert!(
+        rendered_text(&h.app)
+            .iter()
+            .any(|s| s.starts_with("Bluetooth keyboard detected."))
+    );
+    assert!(h.attachments.lock().unwrap().is_empty());
+    assert!(h.app.link.selected().is_none());
+
+    h.observe(ready("wired"));
+    edit(&mut h.app);
+    let draft = h.app.session.keymap().draft().cloned();
+    h.observe(Availability::BluetoothKeyboard);
+    assert_eq!(h.app.session.connection(), &Connection::Disconnected);
+    assert_eq!(h.app.link.selected(), Some("wired"));
+    assert!(rendered_text(&h.app).contains(&"Keyboard disconnected. Edits kept.".to_owned()));
+    assert_eq!(h.app.session.keymap().draft(), draft.as_ref());
+    assert_eq!(*h.attachments.lock().unwrap(), [Some("wired".into())]);
+    assert!(h.writes.lock().unwrap().is_empty());
+}
+
+#[test]
 fn delayed_attachment_leaves_navigation_responsive() {
     use std::sync::mpsc;
 

@@ -15,6 +15,7 @@ pub struct Endpoint {
 pub enum Availability {
     Unknown,
     Missing,
+    BluetoothKeyboard,
     Ready(Endpoint),
     Choices { wired: Endpoint, receiver: Endpoint },
     Ambiguous { count: usize },

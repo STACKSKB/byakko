@@ -1,8 +1,9 @@
 # Byakko — v0.0.1 Alpha
 
-A native Windows and Linux configurator for the **Menel Nia87 over USB**, built
-with Rust and Iced. It uses the keyboard's stock firmware and direct HID access;
-no vendor software, browser, or background service is needed.
+Byakko configures the **Menel Nia87** over wired USB or its 2.4 GHz receiver
+on Windows and Linux. Built with Rust and Iced, it uses the keyboard's stock
+firmware and direct HID access. No vendor software, browser or background
+service is needed.
 
 **This is experimental alpha software.** Hardware validation is still in
 progress, and recovery from every failed write is not guaranteed. The current
@@ -43,8 +44,9 @@ commands and output locations. To try the interface without a keyboard:
 cargo run --release --locked -p byakko-desktop -- --demo
 ```
 
-Omit `--demo` to use a connected Nia87. Connect by USB and close other keyboard
-configurators before starting.
+Omit `--demo` to use a connected Nia87. Connect by USB or the 2.4 GHz receiver
+and close other keyboard configurators before starting. If both are present,
+choose a connection in the desktop app.
 
 On Linux, open the gear menu and choose **Set up keyboard access**. The OS handles administrator authentication. Optional receiver live updates require separate consent. See [Linux installation](docs/linux-install.md) for permissions and alternatives.
 
@@ -57,6 +59,9 @@ backups and local macro names use the [normal-user data directory](docs/local-st
 
 - The native client supports the stock Nia87 over wired USB and its 2.4 GHz receiver.
   QMK/VIA, other keyboards and firmware flashing are outside this version.
+- [Bluetooth discovery](docs/iced-discovery-acceptance.md#bluetooth-discovery)
+  can detect an OS-visible keyboard and list HID metadata. Bluetooth configuration
+  reads and writes are unavailable.
 - Fn system keys and Fn+Esc (factory reset) are protected from reassignment.
 - Diagnostic archives can be captured and exported in the UI; restoring a full
   archive is not a public feature. Historical recovery failures remain unresolved.

@@ -13,9 +13,9 @@ records. It is not verification of rewritten code.
 
 - Build an original native Windows and Linux desktop application in Rust with
   Iced. Do not put JavaScript, Electron, a webview, QML, a vendor helper, a web
-  server, or a Node.js runtime in the desktop product or its build. USB Nia87
-  stock firmware over USB is first; do not flash firmware. QMK/VIA and 2.4 GHz
-  are later independent capabilities.
+  server, or a Node.js runtime in the desktop product or its build. Prioritize the
+  Nia87 with stock firmware over USB. Do not flash firmware. QMK/VIA remains a
+  separate future backend.
 - Preserve full configurator parity as the destination, including keymap,
   macros, lighting, per-key colors, settings, discovery, and the workflows
   users need to work with those features. Keep the user's accepted persistent
@@ -111,9 +111,10 @@ records. It is not verification of rewritten code.
   Rongyuan emulation.
 - Discovery and classification are read-only. Unknown board, firmware, or
   setter variants may be shown as unconfigured or read-only and must not inherit
-  Nia87 write permissions. USB cable and 2.4 GHz receiver are transport
-  variants, not protocol families; USB remains the supported Nia87 configuration
-  transport until receiver relay behavior is observed and validated.
+  Nia87 write permissions. The USB cable and [2.4 GHz receiver](nia87-receiver.md)
+  use the same command family. The receiver additionally requires its validated
+  relay exchange and paired-board identity. [Bluetooth discovery](iced-discovery-acceptance.md#bluetooth-discovery)
+  is metadata-only. Never infer Bluetooth framing or permissions from USB reports.
 - Treat the connected configurator session as the owner of device state. Normal
   runtime loads each feature once, saves its cached before-image, and reads the
   affected feature once after a write when that feature requires readback.
