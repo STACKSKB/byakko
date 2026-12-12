@@ -81,7 +81,7 @@ def assemble(root, build, platform, icon):
         if not data.startswith(expected_magic):
             raise ValueError(f"Wrong executable format for {platform}: {build / filename}")
         files[filename] = data
-    for name in ["LICENSE", "README.md", "docs/source-build.md", "docs/local-storage.md",
+    for name in ["LICENSE", "README.md", "docs/source-build.md", "docs/local-storage.md", "docs/nia87-bluetooth.md",
                  f"docs/release-notes-{VERSION}.md"]:
         files[name] = (root / name).read_bytes()
     files[f"assets/{icon.name}"] = icon.read_bytes()
@@ -89,7 +89,8 @@ def assemble(root, build, platform, icon):
     if platform == "linux":
         for name in ["docs/linux-install.md", "packaging/linux/70-byakko-nia87.rules",
                      "packaging/linux/byakko.desktop", "packaging/linux/71-byakko-seat.rules",
-                     "packaging/linux/71-byakko-receiver-events.rules", "packaging/linux/install-seat-rule.sh"]:
+                     "packaging/linux/71-byakko-receiver-events.rules", "packaging/linux/71-byakko-bluetooth.rules",
+                     "packaging/linux/install-seat-rule.sh"]:
             files[name] = (root / name).read_bytes()
     revision = run(root, "git", "rev-parse", "HEAD")
     linux_info = {}

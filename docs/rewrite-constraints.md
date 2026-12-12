@@ -113,8 +113,9 @@ records. It is not verification of rewritten code.
   setter variants may be shown as unconfigured or read-only and must not inherit
   Nia87 write permissions. The USB cable and [2.4 GHz receiver](nia87-receiver.md)
   use the same command family. The receiver additionally requires its validated
-  relay exchange and paired-board identity. [Bluetooth discovery](iced-discovery-acceptance.md#bluetooth-discovery)
-  is metadata-only. Never infer Bluetooth framing or permissions from USB reports.
+  relay exchange and paired-board identity. [Native Bluetooth](nia87-bluetooth.md)
+  requires the observed report ID 6 input/output collection and board identity.
+  Never infer Bluetooth framing or permissions from USB reports.
 - Treat the connected configurator session as the owner of device state. Normal
   runtime loads each feature once, saves its cached before-image, and reads the
   affected feature once after a write when that feature requires readback.

@@ -1,6 +1,6 @@
 # Byakko — v0.0.1 Alpha
 
-Byakko configures the **Menel Nia87** over wired USB or its 2.4 GHz receiver
+Byakko configures the **Menel Nia87** over wired USB, its 2.4 GHz receiver or Bluetooth
 on Windows and Linux. Built with Rust and Iced, it uses the keyboard's stock
 firmware and direct HID access. No vendor software, browser or background
 service is needed.
@@ -44,11 +44,15 @@ commands and output locations. To try the interface without a keyboard:
 cargo run --release --locked -p byakko-desktop -- --demo
 ```
 
-Omit `--demo` to use a connected Nia87. Connect by USB or the 2.4 GHz receiver
-and close other keyboard configurators before starting. If both are present,
-choose a connection in the desktop app.
+Omit `--demo` to use a connected Nia87. Connect by cable or receiver,
+or pair [Bluetooth](docs/nia87-bluetooth.md) in the operating system. Close
+other keyboard configurators before starting. Choose a connection if more
+than one is available.
 
-On Linux, open the gear menu and choose **Set up keyboard access**. The OS handles administrator authentication. Optional receiver live updates require separate consent. See [Linux installation](docs/linux-install.md) for permissions and alternatives.
+On Linux, open the gear menu. Choose **Set up keyboard access** for USB.
+Receiver live updates and [Bluetooth access](docs/linux-install.md#bluetooth-access)
+each require separate consent because those interfaces also carry typing
+and pointer reports.
 
 Key assignments and macros have explicit save controls. Lighting and settings
 changes save automatically after a short delay. Per-key RGB starts by selecting
@@ -57,11 +61,11 @@ backups and local macro names use the [normal-user data directory](docs/local-st
 
 ## Alpha limits
 
-- The native client supports the stock Nia87 over wired USB and its 2.4 GHz receiver.
+- The native client targets the stock Nia87.
   QMK/VIA, other keyboards and firmware flashing are outside this version.
-- [Bluetooth discovery](docs/iced-discovery-acceptance.md#bluetooth-discovery)
-  recognizes the observed Nia87 Bluetooth HID collection and can list HID
-  metadata. Bluetooth configuration reads and writes are unavailable.
+- [Native Bluetooth](docs/nia87-bluetooth.md) is experimental. Physical checks
+  cover Linux. Windows Bluetooth still needs hardware verification.
+  Screen and music streaming require wired USB.
 - Fn system keys and Fn+Esc (factory reset) are protected from reassignment.
 - Diagnostic archives can be captured and exported in the UI; restoring a full
   archive is not a public feature. Historical recovery failures remain unresolved.

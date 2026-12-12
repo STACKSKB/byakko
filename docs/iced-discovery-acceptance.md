@@ -4,8 +4,9 @@ The Nia87 composition root maps its read-only HID configuration-collection
 enumeration to a backend-neutral desktop availability state. The discovery
 worker has one outstanding scan. It uses OS metadata, including zero-access
 HID handles on Windows, and sends no feature reports. At startup Iced
-attaches a serialized executor to a single matching collection. A wired
-collection and a receiver together require an explicit transport choice.
+attaches a serialized executor to a single matching collection. When several
+transports are present, choose wired USB, the 2.4 GHz receiver or Bluetooth
+explicitly.
 Every later device open checks the selected path and HID collection metadata, including setter-handle reopens
 and archive recovery readback. Idle scans notice removal and retry a read after
 reconnection to the pinned endpoint. Same-transport duplicates and enumeration
@@ -33,12 +34,10 @@ checks and the remaining physical verification.
 
 ## Bluetooth discovery
 
-When discovery finds the recognized Nia87 Bluetooth collection and no
-configurable USB endpoint is available, the desktop identifies the Nia87
-Bluetooth connection and suggests the cable or 2.4 GHz receiver for
-configuration. Other Bluetooth keyboards get the generic hint. If an earlier
-connection was lost, the desktop keeps its selection and edits. The receiver
-itself appears on the USB bus.
+A matching [Bluetooth configuration endpoint](nia87-bluetooth.md) joins
+the same chooser as wired USB and the 2.4 GHz receiver. The receiver itself
+appears on the USB bus. Other Bluetooth keyboards get a generic hint. If an
+earlier connection was lost, the desktop keeps its selection and edits.
 
 To inspect Bluetooth HID metadata locally, run the following command once
 with the keyboard disconnected, then again after connecting it through the
@@ -70,8 +69,9 @@ An empty list means no Bluetooth HID entries were visible to this scan.
   top-level vendor usage and 66-byte input and output capabilities, including
   the report ID byte, with zero feature bytes.
 
-On the observed Linux connection, the OS also exposed Bluetooth LE service
-`FFF0` with `FFF1` for notifications and `FFF2` for writes. The CLI inventories
-HID metadata only. Physical Windows Bluetooth discovery, board identity
-exchange, command framing and timing still need hardware evidence.
-Configuration, including Bluetooth sleep timers, uses the USB cable or receiver.
+A Linux match requires a nonempty HID remote identity to become a
+configuration candidate. Devices without it remain visible in diagnostics.
+The observed Bluetooth LE service `FFF0` with characteristics `FFF1` and
+`FFF2` is unused. The native clients use numbered Bluetooth HID reports.
+The metadata command performs no board check. The selected worker verifies board identity before
+reading configuration. Physical Windows Bluetooth operation remains unverified.

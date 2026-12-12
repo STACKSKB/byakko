@@ -1,6 +1,6 @@
 # Linux source-checkout setup (alpha)
 
-In the native desktop app, open the gear menu at the top right and choose **Set up keyboard access**.
+For USB and receiver access in the native desktop app, open the gear menu at the top right and choose **Set up keyboard access**.
 Approve the system prompt. Byakko retries an initial read when the selected keyboard is idle.
 Use **Read / reconnect** to retry manually. **Find connections** refreshes the device list.
 A foreground terminal uses sudo. GUI launches, redirected standard input, and background terminal jobs use the graphical polkit agent. If the desktop has no running polkit authentication
@@ -20,6 +20,31 @@ reports. Byakko consumes the vendor notification report. To revoke this opt-in, 
 `/etc/udev/rules.d/71-byakko-receiver-events.rules`, reload udev rules and unplug and
 replug the receiver. The default configuration rule can remain installed.
 To remove this setup, remove the named rule as administrator, reload udev rules, and reconnect.
+
+### Bluetooth access
+
+The Nia87 Bluetooth HID node combines typing, pointer and configuration
+reports. **Granting access lets other programs running as your user read
+typing and pointer input on this keyboard.** Byakko's configuration transport
+discards unrelated reports. The USB permission button leaves Bluetooth
+permissions unchanged.
+
+Select **Bluetooth** in the configurator. Open the gear menu, choose
+**Bluetooth access…** and review the warning before choosing **Allow Bluetooth
+access**. The optional active-seat rule checks the Bluetooth bus, keyboard IDs
+and exact observed descriptor hash. The permission applies to matching devices
+on future connections. You can also install the same rule from a source checkout.
+
+```sh
+sudo install -o root -g root -m 0644 packaging/linux/71-byakko-bluetooth.rules /etc/udev/rules.d/71-byakko-bluetooth.rules
+sudo udevadm control --reload-rules
+```
+
+Reconnect the keyboard over Bluetooth, press a key and choose **Read / reconnect**.
+To revoke the permission, remove `/etc/udev/rules.d/71-byakko-bluetooth.rules`
+as administrator, reload the rules and reconnect. The app runs as an ordinary
+desktop user. See [Bluetooth configuration](nia87-bluetooth.md) for the CLI and
+hardware coverage.
 
 ### Manual installation for wired USB
 
