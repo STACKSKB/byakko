@@ -19,6 +19,19 @@ Iced's Macro file panel also imports the retained application's v1 files and
 exports device-neutral v2 documents. See `macro-documents.md`; the legacy file
 format described later in this document still applies to the research GUI.
 
+### Clearing a draft or removing a macro from a key
+
+**Clear sequence** removes events from the draft and keeps the repeat count.
+**Revert draft** restores the loaded program. **Save macro** and **Save & assign**
+both require a non-empty sequence. To replace a program in a keyboard slot,
+edit, record or import a new sequence and choose **Save macro**. The editor
+has no command to erase a stored program.
+
+To stop a key from triggering a macro, open **Keys**, select the layer and
+key, and choose a replacement under **Assign action**. Choose **Other** →
+**Disabled** if the key should do nothing. Select **Save assignments**.
+The program remains in its slot and other keys can still trigger it.
+
 ## Retained research application
 
 Load a macro slot before recording. Start recording to append to the local
@@ -53,9 +66,6 @@ New measured recordings finish with a 50 ms wait, matching the audited official
 save path. Fixed delay uses the selected 1–65,535 ms value for recorded intervals
 and the final wait. Synthetic releases have zero waits between them. Existing
 manual/imported events, including explicit zero waits, remain unchanged.
-
-Clear draft removes events locally while retaining repeat count and metadata.
-Revert restores the loaded baseline; Save to keyboard applies the staged change.
 
 Binding mode is stored on the key; repeat count is stored in the shared macro
 slot. Toggle and hold modes require count 1 to match the official save policy.
