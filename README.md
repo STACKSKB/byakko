@@ -63,8 +63,8 @@ backups and local macro names use the [normal-user data directory](docs/local-st
 
 - The native client targets the stock Nia87.
   QMK/VIA, other keyboards and firmware flashing are outside this version.
-- [Native Bluetooth](docs/nia87-bluetooth.md) is experimental. Physical checks
-  cover Linux. Windows Bluetooth still needs hardware verification.
+- [Native Bluetooth](docs/nia87-bluetooth.md) is experimental. Use USB or
+  the 2.4 GHz receiver if Bluetooth configuration is unavailable.
   Screen and music streaming require wired USB.
 - Fn system keys and Fn+Esc (factory reset) are protected from reassignment.
 - Diagnostic archives can be captured and exported in the UI; restoring a full

@@ -68,7 +68,7 @@ changes. The following checks used backups and independent verification.
   restored white using `FA FF FA`. Only the red and blue bytes at lighting
   offsets 5 and 7 differed in the complete comparison.
 
-Onboard events were observed during shortcut use. Individual shortcuts,
-physical Windows behavior, long-term persistence, macro playback and fault
-recovery still need verification. Screen and music streaming require a wired
+Onboard events were observed during shortcut use. Those Linux checks did
+not cover each individual shortcut, long-term persistence, macro playback
+or fault recovery. Screen and music streaming require a wired
 USB connection. This transport is native only.

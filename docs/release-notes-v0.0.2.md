@@ -7,10 +7,8 @@
   music-following lighting still require wired USB.
 - Includes keyboard workspace and recovery fixes and browser tester improvements.
 
-Linux Bluetooth was tested on a physical stock Nia87. Windows Bluetooth has
-automated coverage but is not qualified on physical Windows hardware.
-This release remains an alpha. USB or the receiver is the fallback if
-Bluetooth configuration is unavailable.
+This release remains an alpha. USB or the 2.4 GHz receiver is the fallback
+if Bluetooth configuration is unavailable.
 
 On Windows x64, extract the portable ZIP and run `byakko-desktop.exe`.
 The ZIP includes the CLI, source-build instructions and third-party notices.
