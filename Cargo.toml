@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 description = "Native Nia87 configuration research tools"
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 
 [workspace]
 members = ["crates/byakko-core", "crates/byakko-protocol", "crates/byakko-devices", "crates/byakko-desktop", "crates/byakko-cli", "crates/byakko-web"]
