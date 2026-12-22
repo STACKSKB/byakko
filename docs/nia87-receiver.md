@@ -92,7 +92,9 @@ intentional global-white convention remains semantic `FF FF FF` to wire
 `FA FF FA`; exact comparisons must still report any raw byte differences.
 
 Browser WASM tests cover a simulated relay only, not physical WebHID on this
-receiver. Receiver host-lighting streams remain blocked as unverified. Browser
+receiver. Native Screen Follow and Music Follow are experimental on the
+receiver. Physical output, sustained frame rate and restoration after stopping
+still need hardware verification. Browser
 receiver notification delivery remains disabled. Native input notifications
 remain unverified until an actual event is observed. Linux builds and descriptor
 checks do not establish physical receiver access or a working udev grant.
@@ -100,6 +102,18 @@ checks do not establish physical receiver access or a working udev grant.
 See [pre-alpha support](pre-alpha-support.md), the
 [acceptance ledger](parity-status.md), and the
 [browser transport notes](webhid-browser.md) for the wider product limits.
+
+## Native Screen Follow and Music Follow
+
+Select the 2.4 GHz receiver and start either mode from Lighting. The native
+app uses the same backup, verified mode change and verified restoration on
+Stop as wired USB. Each frame sends a next-packet length command (`FE 08`
+for screen or `FE 10` for music), waits 10 ms, then sends the frame through
+the selected keyboard relay. Screen uses the checksummed RGB header. Music
+packs two bands per byte, low nibble first, without a checksum. The length
+command and frame both use the existing relay status and selection sequence.
+This sequence is inferred from the driver requests and still needs confirmation
+on the receiver.
 
 ## Native research clients
 

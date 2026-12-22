@@ -15,7 +15,7 @@ use std::{
 };
 
 const WIRED_PID: u16 = 0x4015;
-const RECEIVER_PID: u16 = 0x4011;
+pub(super) const RECEIVER_PID: u16 = 0x4011;
 const BLUETOOTH_PID: u16 = 0x4013;
 
 // OS-held lock survives neither crashes nor process exit. The empty lock file
@@ -526,7 +526,7 @@ fn feature_read_exchange(
 
 // The receiver is a command relay. Its status and target selection are part
 // of each exchange, while the ordinary Nia87 command and its pacing stay intact.
-fn host_report(payload: [u8; 64]) -> [u8; 65] {
+pub(super) fn host_report(payload: [u8; 64]) -> [u8; 65] {
     let mut report = [0; 65];
     report[1..].copy_from_slice(&payload);
     report

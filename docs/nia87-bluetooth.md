@@ -70,5 +70,6 @@ changes. The following checks used backups and independent verification.
 
 Onboard events were observed during shortcut use. Those Linux checks did
 not cover each individual shortcut, long-term persistence, macro playback
-or fault recovery. Screen and music streaming require a wired
-USB connection. This transport is native only.
+or fault recovery. Screen and music streaming are unavailable over Bluetooth.
+Use wired USB or the experimental [2.4 GHz receiver path](nia87-receiver.md).
+Bluetooth is native only.

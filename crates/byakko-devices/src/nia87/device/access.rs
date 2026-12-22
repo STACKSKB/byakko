@@ -28,6 +28,22 @@ pub(super) enum Selection<'a> {
 }
 
 impl Selection<'_> {
+    pub(super) fn host_link(self) -> ApplyResult<lighting::HostLink> {
+        match self {
+            Self::Expected(access)
+                if access.target.identity().bus == crate::hid::Bus::Bluetooth =>
+            {
+                Err(apply_error::not_attempted(
+                    "Screen and music streaming are unavailable over Bluetooth",
+                ))
+            }
+            Self::Expected(access) if access.target.product_id() == transport::RECEIVER_PID => {
+                Ok(lighting::HostLink::Receiver)
+            }
+            _ => Ok(lighting::HostLink::Wired),
+        }
+    }
+
     pub(super) fn is_wireless(self) -> bool {
         matches!(self, Self::Expected(access) if matches!(access.target.product_id(), 0x4011 | 0x4013))
     }
@@ -289,6 +305,20 @@ mod tests {
         })
         .unwrap();
         Access::bound(target)
+    }
+
+    #[test]
+    fn host_streaming_uses_the_selected_usb_transport_only() {
+        use lighting::HostLink;
+        assert!(matches!(
+            selected(0x4011).selection().host_link(),
+            Ok(HostLink::Receiver)
+        ));
+        assert!(matches!(
+            selected(0x4015).selection().host_link(),
+            Ok(HostLink::Wired)
+        ));
+        assert!(selected(0x4013).selection().host_link().is_err());
     }
 
     #[test]

@@ -1,6 +1,45 @@
-//! Original USB host-frame encoders from the selected Nia87 protocol trace.
+//! Nia87 wired and receiver host-frame encoders.
 //! These encode frames only; they do not sample audio or capture a screen.
-//! Wireless framing is deliberately separate and is not implemented here.
+
+pub enum Frame {
+    Screen([u8; 3]),
+    Music([u8; 32]),
+}
+
+impl Frame {
+    pub fn wired(self) -> [u8; 64] {
+        match self {
+            Self::Screen(rgb) => screen_report(rgb),
+            Self::Music(bands) => music_report(bands),
+        }
+    }
+
+    /// The Nia87 receiver expects a separate, unchecksummed next-length
+    /// command. Music counts packed band bytes, excluding the opcode.
+    pub fn receiver(self) -> ([u8; 64], [u8; 64]) {
+        let mut length = [0; 64];
+        length[0] = 0xfe;
+        let payload = match self {
+            Self::Screen(rgb) => {
+                length[1] = 8;
+                screen_report(rgb)
+            }
+            Self::Music(bands) => {
+                length[1] = 16;
+                let mut report = [0; 64];
+                report[0] = 0x0d;
+                // The vendor path overwrites the first half of its original
+                // band buffer in place. Preserve the remaining bytes too.
+                report[17..33].copy_from_slice(&bands[16..]);
+                for (byte, &[low, high]) in report[1..17].iter_mut().zip(bands.as_chunks::<2>().0) {
+                    *byte = low.min(15) | (high.min(15) << 4);
+                }
+                report
+            }
+        };
+        (length, payload)
+    }
+}
 
 /// A screen sample is one RGB pixel, matching the captured Nia87 helper frame.
 pub fn screen_report(rgb: [u8; 3]) -> [u8; 64] {
@@ -30,6 +69,30 @@ fn bit7(report: &mut [u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receiver_screen_keeps_the_rgb_checksum() {
+        let (length, payload) = Frame::Screen([1, 2, 3]).receiver();
+        assert_eq!(&length[..2], &[0xfe, 8]);
+        assert_eq!(&payload[..8], &[0x0e, 1, 2, 3, 0, 0, 0, 0xeb]);
+        assert_eq!(&length[2..], &[0; 62]);
+        assert_eq!(&payload[8..], &[0; 56]);
+    }
+
+    #[test]
+    fn receiver_music_packs_low_first_without_overwriting_band_data_at_byte_seven() {
+        let bands = std::array::from_fn(|i| (i % 16) as u8);
+        let (length, payload) = Frame::Music(bands).receiver();
+        assert_eq!(&length[..2], &[0xfe, 16]);
+        assert_eq!(&length[2..], &[0; 62]);
+        assert_eq!(payload[0], 0x0d);
+        assert_eq!(
+            &payload[1..17],
+            &[0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe].repeat(2)
+        );
+        assert_eq!(&payload[17..33], &bands[16..]);
+        assert_eq!(&payload[33..], &[0; 31]);
+    }
 
     #[test]
     fn screen_header_checksum_wraps_without_consuming_pixel_fields() {

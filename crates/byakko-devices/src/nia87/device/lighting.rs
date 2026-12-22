@@ -8,6 +8,8 @@ use byakko_protocol::nia87::board::FirmwareProfile;
 use byakko_protocol::nia87::host_adapter::{
     lighting_matches_report, lighting_restore_report, submitted_lighting,
 };
+use byakko_protocol::nia87::host_lighting::Frame;
+use std::time::Duration;
 
 /// Read one raw-preserving global-lighting response.
 pub fn read_lighting() -> Result<byakko_protocol::nia87::lighting::Lighting> {
@@ -25,10 +27,36 @@ pub(super) fn read_lighting_with(
 /// restoration. Explicit finish reports restoration errors to the caller.
 pub struct HostLightingSession {
     session: Session,
+    link: HostLink,
     saved: byakko_protocol::nia87::lighting::Lighting,
     active: byakko_protocol::nia87::lighting::Lighting,
     backups: std::path::PathBuf,
     finished: bool,
+}
+
+pub(super) enum HostLink {
+    Wired,
+    Receiver,
+}
+
+impl HostLink {
+    fn send(
+        &self,
+        frame: Frame,
+        device: &impl FeatureSetter,
+        wait: impl FnOnce(Duration),
+    ) -> Result<()> {
+        let payload = match self {
+            Self::Wired => frame.wired(),
+            Self::Receiver => {
+                let (length, payload) = frame.receiver();
+                device.send_setter(&transport::host_report(length))?;
+                wait(Duration::from_millis(10));
+                payload
+            }
+        };
+        device.send_setter(&transport::host_report(payload))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,11 +75,7 @@ impl HostLightingSession {
         if !matches!(desired.effect_id, 20..=22) {
             return Err(not_attempted("Host lighting requires screen or music mode"));
         }
-        if selection.is_wireless() {
-            return Err(not_attempted(
-                "Screen and music streaming require a wired USB connection",
-            ));
-        }
+        let link = selection.host_link()?;
         let session = Session::open_for_write(selection)?;
         let active = apply_lighting_on_device(
             session.device(),
@@ -62,6 +86,7 @@ impl HostLightingSession {
         )?;
         Ok(Self {
             session,
+            link,
             saved: expected.clone(),
             active,
             backups: backups.to_owned(),
@@ -86,20 +111,22 @@ impl HostLightingSession {
         if self.active.effect_id() != 21 {
             return Err("Screen frame requires screen mode".into());
         }
-        let mut host = [0u8; 65];
-        host[1..].copy_from_slice(&byakko_protocol::nia87::host_lighting::screen_report(rgb));
-        self.session.device().send_setter(&host)?;
-        Ok(())
+        self.link.send(
+            Frame::Screen(rgb),
+            self.session.device(),
+            std::thread::sleep,
+        )
     }
 
     pub fn send_music(&self, bands: [u8; 32]) -> Result<()> {
         if !matches!(self.active.effect_id(), 20 | 22) {
             return Err("Music frame requires music mode".into());
         }
-        let mut host = [0u8; 65];
-        host[1..].copy_from_slice(&byakko_protocol::nia87::host_lighting::music_report(bands));
-        self.session.device().send_setter(&host)?;
-        Ok(())
+        self.link.send(
+            Frame::Music(bands),
+            self.session.device(),
+            std::thread::sleep,
+        )
     }
 
     fn restore(&mut self) -> ApplyResult<byakko_protocol::nia87::lighting::Lighting> {
@@ -272,6 +299,65 @@ fn submit_lighting_report(
 #[cfg(test)]
 mod submission_tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Stream(std::cell::RefCell<Vec<[u8; 65]>>);
+
+    impl FeatureSetter for Stream {
+        fn send_setter(&self, report: &[u8]) -> Result<()> {
+            self.0.borrow_mut().push(report.try_into().unwrap());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn only_receiver_frames_send_a_length_and_wait_before_each_payload() {
+        let stream = Stream::default();
+        for (i, frame) in [Frame::Screen([1, 2, 3]), Frame::Music([6; 32])]
+            .into_iter()
+            .enumerate()
+        {
+            let mut waited = false;
+            HostLink::Receiver
+                .send(frame, &stream, |delay| {
+                    assert_eq!(delay, Duration::from_millis(10));
+                    assert_eq!(stream.0.borrow().len(), i * 2 + 1);
+                    waited = true;
+                })
+                .unwrap();
+            assert!(waited);
+        }
+        HostLink::Wired
+            .send(Frame::Music([6; 32]), &stream, |_| {
+                panic!("unexpected wait")
+            })
+            .unwrap();
+        let sent = stream.0.into_inner();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(&sent[0][..3], &[0, 0xfe, 8]);
+        assert_eq!(&sent[1][..5], &[0, 0x0e, 1, 2, 3]);
+        assert_eq!(&sent[2][..3], &[0, 0xfe, 16]);
+        assert_eq!(&sent[3][..3], &[0, 0x0d, 0x66]);
+        assert_eq!(&sent[4][9..41], &[6; 32]);
+    }
+
+    #[test]
+    fn failed_length_stops_before_wait_or_frame() {
+        struct Reject;
+        impl FeatureSetter for Reject {
+            fn send_setter(&self, report: &[u8]) -> Result<()> {
+                assert_eq!(report[1], 0xfe);
+                Err("length rejected".into())
+            }
+        }
+        assert!(
+            HostLink::Receiver
+                .send(Frame::Screen([0; 3]), &Reject, |_| panic!(
+                    "unexpected wait"
+                ))
+                .is_err()
+        );
+    }
 
     #[test]
     fn ordinary_submission_sends_once_without_read_or_restore() {
