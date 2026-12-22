@@ -1,4 +1,4 @@
-# Byakko — v0.0.2 Alpha
+# Byakko — v0.0.3 Alpha
 
 Byakko configures the **Menel Nia87** over wired USB, its 2.4 GHz receiver or Bluetooth
 on Windows and Linux. Built with Rust and Iced, it uses the keyboard's stock
@@ -8,7 +8,7 @@ service is needed.
 **This is experimental alpha software.** Hardware validation is still in
 progress, and recovery from every failed write is not guaranteed. The current
 application is on [`master`](https://github.com/STACKSKB/byakko/tree/master).
-See the [v0.0.2 alpha release notes](docs/release-notes-v0.0.2.md) for package and launch instructions.
+See the [v0.0.3 alpha release notes](docs/release-notes-v0.0.3.md) for package and launch instructions.
 
 ## What it does
 
@@ -65,7 +65,9 @@ backups and local macro names use the [normal-user data directory](docs/local-st
   QMK/VIA, other keyboards and firmware flashing are outside this version.
 - [Native Bluetooth](docs/nia87-bluetooth.md) is experimental. Use USB or
   the 2.4 GHz receiver if Bluetooth configuration is unavailable.
-  Screen and music streaming require wired USB.
+  Screen Follow and Music Follow passed short Windows tests on the
+  [2.4 GHz receiver](docs/nia87-receiver.md). Bluetooth streaming has
+  not been tested on hardware.
 - Fn system keys and Fn+Esc (factory reset) are protected from reassignment.
 - Diagnostic archives can be captured and exported in the UI; restoring a full
   archive is not a public feature. Historical recovery failures remain unresolved.

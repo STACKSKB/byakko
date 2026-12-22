@@ -82,7 +82,7 @@ def assemble(root, build, platform, icon):
             raise ValueError(f"Wrong executable format for {platform}: {build / filename}")
         files[filename] = data
     for name in ["LICENSE", "README.md", "docs/source-build.md", "docs/local-storage.md", "docs/nia87-bluetooth.md",
-                 f"docs/release-notes-{VERSION}.md"]:
+                 "docs/nia87-receiver.md", f"docs/release-notes-{VERSION}.md"]:
         files[name] = (root / name).read_bytes()
     files[f"assets/{icon.name}"] = icon.read_bytes()
     files["assets/README.md"] = (root / "packaging/icons/README.md").read_bytes()

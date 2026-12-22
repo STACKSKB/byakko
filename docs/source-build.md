@@ -1,4 +1,4 @@
-# Build Byakko (v0.0.1 Alpha)
+# Build Byakko
 
 These instructions build the native Iced desktop and independent CLI from the
 master branch. Portable packages are available through GitHub Releases.
