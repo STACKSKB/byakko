@@ -61,6 +61,9 @@ const GETTER_WAIT: Duration = Duration::from_secs(2);
 // Setters have no command reply. Allow time for a negative echo on each
 // report, including intermediate pages. Existing feature pacing follows.
 const SETTER_WAIT: Duration = Duration::from_millis(300);
+// Frames are replaceable. Listen for errors for one music sample period.
+// Any late echo seen by a following send also stops the stream.
+const FRAME_WAIT: Duration = Duration::from_millis(30);
 
 pub(super) fn read(device: &BluetoothDevice, request: &[u8; 64]) -> Result<[u8; 64]> {
     device.write_report(&wire::command(request))?;
@@ -69,8 +72,16 @@ pub(super) fn read(device: &BluetoothDevice, request: &[u8; 64]) -> Result<[u8; 
 }
 
 pub(super) fn send_setter(device: &BluetoothDevice, payload: &[u8; 64]) -> Result<()> {
+    send_output(device, payload, SETTER_WAIT)
+}
+
+pub(super) fn send_frame(device: &BluetoothDevice, payload: &[u8; 64]) -> Result<()> {
+    send_output(device, payload, FRAME_WAIT)
+}
+
+fn send_output(device: &BluetoothDevice, payload: &[u8; 64], timeout: Duration) -> Result<()> {
     device.write_report(&wire::command(payload))?;
-    let response = receive(SETTER_WAIT, |wait| device.read_report(wait))?;
+    let response = receive(timeout, |wait| device.read_report(wait))?;
     Ok(wire::setter_result(payload, response)?)
 }
 
@@ -98,6 +109,28 @@ fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_echo_after_an_event_or_during_a_later_frame_stops_streaming() {
+        use byakko_protocol::nia87::host_lighting::Frame;
+        let payload = Frame::Music([4; 32]).bluetooth();
+        let mut echo = wire::command(&payload);
+        echo[1] = 0x88;
+        let mut event = [0; wire::REPORT_LEN];
+        event[..5].copy_from_slice(&[6, 0x66, 4, 6, 0]);
+        let mut reports = [event, echo].into_iter();
+        let response = receive(FRAME_WAIT, |wait| {
+            assert!(wait <= Duration::from_millis(30));
+            Ok(reports.next())
+        })
+        .unwrap();
+        assert_eq!(wire::setter_result(&payload, response), Err(Error::Asleep));
+        let newer = Frame::Music([5; 32]).bluetooth();
+        assert_eq!(
+            wire::setter_result(&newer, response),
+            Err(Error::UnexpectedReply)
+        );
+    }
 
     #[test]
     fn unrelated_reports_and_duplicate_events_do_not_consume_the_reply() {

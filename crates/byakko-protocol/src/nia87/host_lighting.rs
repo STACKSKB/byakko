@@ -1,4 +1,4 @@
-//! Nia87 wired and receiver host-frame encoders.
+//! Nia87 wired, receiver and Bluetooth host-frame encoders.
 //! These encode frames only; they do not sample audio or capture a screen.
 
 pub enum Frame {
@@ -27,18 +27,42 @@ impl Frame {
             Self::Music(bands) => {
                 length[1] = 16;
                 let mut report = [0; 64];
-                report[0] = 0x0d;
-                // The vendor path overwrites the first half of its original
-                // band buffer in place. Preserve the remaining bytes too.
-                report[17..33].copy_from_slice(&bands[16..]);
-                for (byte, &[low, high]) in report[1..17].iter_mut().zip(bands.as_chunks::<2>().0) {
-                    *byte = low.min(15) | (high.min(15) << 4);
-                }
+                report[..33].copy_from_slice(&packed_music(bands));
                 report
             }
         };
         (length, payload)
     }
+
+    /// Experimental Bluetooth command body. The raw driver request adds
+    /// 56 0C before checksum insertion. Only unused music padding is omitted
+    /// to fit the existing 64-byte command inside the numbered HID report.
+    pub fn bluetooth(self) -> [u8; 64] {
+        let mut payload = [0; 64];
+        payload[..2].copy_from_slice(&[0x56, 0x0c]);
+        match self {
+            Self::Screen(rgb) => {
+                payload[2] = 0x0e;
+                payload[3..6].copy_from_slice(&rgb);
+                // Match the captured RGB sample's zero fourth color byte.
+                bit7(&mut payload);
+            }
+            Self::Music(bands) => payload[2..35].copy_from_slice(&packed_music(bands)),
+        }
+        payload
+    }
+}
+
+fn packed_music(bands: [u8; 32]) -> [u8; 33] {
+    let mut report = [0; 33];
+    report[0] = 0x0d;
+    // The vendor path overwrites the first half of its original band buffer
+    // in place. Preserve the remaining bytes too.
+    report[17..].copy_from_slice(&bands[16..]);
+    for (byte, &[low, high]) in report[1..17].iter_mut().zip(bands.as_chunks::<2>().0) {
+        *byte = low.min(15) | (high.min(15) << 4);
+    }
+    report
 }
 
 /// A screen sample is one RGB pixel, matching the captured Nia87 helper frame.
@@ -69,6 +93,29 @@ fn bit7(report: &mut [u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bluetooth_screen_checksums_the_prefixed_header_inside_the_hid_envelope() {
+        let report = crate::nia87::bluetooth::command(&Frame::Screen([1, 2, 3]).bluetooth());
+        assert_eq!(
+            &report[..10],
+            &[6, 0x55, 0x56, 0x0c, 0x0e, 1, 2, 3, 0, 0x89]
+        );
+        assert_eq!(&report[10..], &[0; 56]);
+    }
+
+    #[test]
+    fn bluetooth_music_preserves_all_pairs_and_tail_without_a_checksum() {
+        let bands = std::array::from_fn(|i| (i % 16) as u8);
+        let report = crate::nia87::bluetooth::command(&Frame::Music(bands).bluetooth());
+        assert_eq!(&report[..5], &[6, 0x55, 0x56, 0x0c, 0x0d]);
+        assert_eq!(
+            &report[5..21],
+            &[0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe].repeat(2)
+        );
+        assert_eq!(&report[21..37], &bands[16..]);
+        assert_eq!(&report[37..], &[0; 29]);
+    }
 
     #[test]
     fn receiver_screen_keeps_the_rgb_checksum() {

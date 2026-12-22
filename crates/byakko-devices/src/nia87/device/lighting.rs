@@ -37,25 +37,27 @@ pub struct HostLightingSession {
 pub(super) enum HostLink {
     Wired,
     Receiver,
+    Bluetooth,
 }
 
 impl HostLink {
     fn send(
         &self,
         frame: Frame,
-        device: &impl FeatureSetter,
+        mut send: impl FnMut(&[u8; 64]) -> Result<()>,
         wait: impl FnOnce(Duration),
     ) -> Result<()> {
         let payload = match self {
             Self::Wired => frame.wired(),
+            Self::Bluetooth => frame.bluetooth(),
             Self::Receiver => {
                 let (length, payload) = frame.receiver();
-                device.send_setter(&transport::host_report(length))?;
+                send(&length)?;
                 wait(Duration::from_millis(10));
                 payload
             }
         };
-        device.send_setter(&transport::host_report(payload))
+        send(&payload)
     }
 }
 
@@ -75,7 +77,7 @@ impl HostLightingSession {
         if !matches!(desired.effect_id, 20..=22) {
             return Err(not_attempted("Host lighting requires screen or music mode"));
         }
-        let link = selection.host_link()?;
+        let link = selection.host_link();
         let session = Session::open_for_write(selection)?;
         let active = apply_lighting_on_device(
             session.device(),
@@ -111,20 +113,24 @@ impl HostLightingSession {
         if self.active.effect_id() != 21 {
             return Err("Screen frame requires screen mode".into());
         }
-        self.link.send(
-            Frame::Screen(rgb),
-            self.session.device(),
-            std::thread::sleep,
-        )
+        self.send_frame(Frame::Screen(rgb))
     }
 
     pub fn send_music(&self, bands: [u8; 32]) -> Result<()> {
         if !matches!(self.active.effect_id(), 20 | 22) {
             return Err("Music frame requires music mode".into());
         }
+        self.send_frame(Frame::Music(bands))
+    }
+
+    fn send_frame(&self, frame: Frame) -> Result<()> {
+        let device = self.session.device();
         self.link.send(
-            Frame::Music(bands),
-            self.session.device(),
+            frame,
+            |payload| match device {
+                Handle::Bluetooth(radio) => crate::nia87::bluetooth::send_frame(radio, payload),
+                Handle::Usb(_) => device.send_setter(&transport::host_report(*payload)),
+            },
             std::thread::sleep,
         )
     }
@@ -300,39 +306,31 @@ fn submit_lighting_report(
 mod submission_tests {
     use super::*;
 
-    #[derive(Default)]
-    struct Stream(std::cell::RefCell<Vec<[u8; 65]>>);
-
-    impl FeatureSetter for Stream {
-        fn send_setter(&self, report: &[u8]) -> Result<()> {
-            self.0.borrow_mut().push(report.try_into().unwrap());
-            Ok(())
-        }
-    }
-
     #[test]
     fn only_receiver_frames_send_a_length_and_wait_before_each_payload() {
-        let stream = Stream::default();
+        let stream = std::cell::RefCell::new(Vec::new());
+        let send = |payload: &[u8; 64]| {
+            stream.borrow_mut().push(transport::host_report(*payload));
+            Ok(())
+        };
         for (i, frame) in [Frame::Screen([1, 2, 3]), Frame::Music([6; 32])]
             .into_iter()
             .enumerate()
         {
             let mut waited = false;
             HostLink::Receiver
-                .send(frame, &stream, |delay| {
+                .send(frame, send, |delay| {
                     assert_eq!(delay, Duration::from_millis(10));
-                    assert_eq!(stream.0.borrow().len(), i * 2 + 1);
+                    assert_eq!(stream.borrow().len(), i * 2 + 1);
                     waited = true;
                 })
                 .unwrap();
             assert!(waited);
         }
         HostLink::Wired
-            .send(Frame::Music([6; 32]), &stream, |_| {
-                panic!("unexpected wait")
-            })
+            .send(Frame::Music([6; 32]), send, |_| panic!("unexpected wait"))
             .unwrap();
-        let sent = stream.0.into_inner();
+        let sent = stream.into_inner();
         assert_eq!(sent.len(), 5);
         assert_eq!(&sent[0][..3], &[0, 0xfe, 8]);
         assert_eq!(&sent[1][..5], &[0, 0x0e, 1, 2, 3]);
@@ -342,19 +340,34 @@ mod submission_tests {
     }
 
     #[test]
-    fn failed_length_stops_before_wait_or_frame() {
-        struct Reject;
-        impl FeatureSetter for Reject {
-            fn send_setter(&self, report: &[u8]) -> Result<()> {
-                assert_eq!(report[1], 0xfe);
-                Err("length rejected".into())
-            }
+    fn bluetooth_frames_are_single_commands_without_receiver_controls() {
+        let mut sent = Vec::new();
+        for frame in [Frame::Screen([4, 5, 6]), Frame::Music([3; 32])] {
+            HostLink::Bluetooth
+                .send(
+                    frame,
+                    |payload| {
+                        sent.push(*payload);
+                        Ok(())
+                    },
+                    |_| panic!("unexpected receiver delay"),
+                )
+                .unwrap();
         }
+        assert_eq!(sent.len(), 2);
+        assert_eq!(&sent[0][..6], &[0x56, 0x0c, 0x0e, 4, 5, 6]);
+        assert_eq!(&sent[1][..4], &[0x56, 0x0c, 0x0d, 0x33]);
+    }
+
+    #[test]
+    fn failed_length_stops_before_wait_or_frame() {
+        let reject = |report: &[u8; 64]| {
+            assert_eq!(report[0], 0xfe);
+            Err("length rejected".into())
+        };
         assert!(
             HostLink::Receiver
-                .send(Frame::Screen([0; 3]), &Reject, |_| panic!(
-                    "unexpected wait"
-                ))
+                .send(Frame::Screen([0; 3]), reject, |_| panic!("unexpected wait"))
                 .is_err()
         );
     }

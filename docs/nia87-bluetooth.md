@@ -43,11 +43,27 @@ The `55` and `66` markers were also described for related keyboards in
 The Nia87 report ID, collection and command behavior are board-specific.
 
 One getter can be outstanding. Unrelated input and repeated events do not
-extend the two-second reply deadline. Setters wait 300 ms per report for a
+extend the two-second reply deadline. Configuration setters wait 300 ms per report for a
 negative echo, in addition to normal feature pacing. A silent output carries
 transport evidence only. Keymap, macro and settings saves verify a single
 readback. Lighting and picture saves use transport acceptance. Use an explicit
 read to verify them. There is no automatic command resend.
+
+## Experimental Screen Follow and Music Follow
+
+Choose Bluetooth, open Lighting and start the desired mode. Keep the keyboard
+awake. Stop requests restoration of the saved lighting and checks the readback.
+If restoration cannot be confirmed, wake the keyboard and use Read / reconnect
+to inspect its state.
+
+Bluetooth streaming has no physical validation yet. The implementation uses
+the existing `06 55` HID envelope for a single `56 0C`-prefixed command per
+frame. Screen uses a checksummed RGB header with a zero fourth color byte.
+Music packs two bands per byte without a checksum. The driver request format
+supports the prefix and packing, but the final HID wrapping and screen
+checksum placement are inferred. Frames listen for errors for 30 ms before
+accepting the next sample. A negative echo or unexpected command reply stops
+streaming. Mode changes and restoration retain normal configuration timing.
 
 ## Hardware coverage
 
@@ -70,6 +86,5 @@ changes. The following checks used backups and independent verification.
 
 Onboard events were observed during shortcut use. Those Linux checks did
 not cover each individual shortcut, long-term persistence, macro playback
-or fault recovery. Screen and music streaming are unavailable over Bluetooth.
-Use wired USB or the experimental [2.4 GHz receiver path](nia87-receiver.md).
-Bluetooth is native only.
+or fault recovery. For hardware-tested streaming, use wired USB or the
+[2.4 GHz receiver](nia87-receiver.md). Bluetooth is native only.
