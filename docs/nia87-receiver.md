@@ -92,9 +92,8 @@ intentional global-white convention remains semantic `FF FF FF` to wire
 `FA FF FA`; exact comparisons must still report any raw byte differences.
 
 Browser WASM tests cover a simulated relay only, not physical WebHID on this
-receiver. Native Screen Follow and Music Follow are experimental on the
-receiver. Physical output, sustained frame rate and restoration after stopping
-still need hardware verification. Browser
+receiver. Native Screen Follow and Music Follow passed short Windows tests
+on the receiver. Sustained frame rate remains unverified. Browser
 receiver notification delivery remains disabled. Native input notifications
 remain unverified until an actual event is observed. Linux builds and descriptor
 checks do not establish physical receiver access or a working udev grant.
@@ -112,8 +111,14 @@ for screen or `FE 10` for music), waits 10 ms, then sends the frame through
 the selected keyboard relay. Screen uses the checksummed RGB header. Music
 packs two bands per byte, low nibble first, without a checksum. The length
 command and frame both use the existing relay status and selection sequence.
-This sequence is inferred from the driver requests and still needs confirmation
-on the receiver.
+
+With the USB cable disconnected, the Windows desktop controller and native
+samplers streamed each mode for eight seconds through the receiver. The LEDs
+followed a red, green and blue window in Screen Follow and responded to notes
+and pauses in Music Follow 2. After each explicit Stop, the original effect
+returned and a separate lighting read matched the full original report.
+These checks used a controller harness. They did not exercise the Iced
+controls, window close, disconnect recovery or other music variants.
 
 ## Native research clients
 
