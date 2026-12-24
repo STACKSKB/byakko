@@ -21,6 +21,7 @@ pub enum Value {
     Labels(Option<BTreeMap<String, String>>),
     SavedLabels(BTreeMap<String, String>),
     Exported,
+    CaptureSaved(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -165,8 +166,11 @@ impl Files {
                     .ok_or("Capture a configuration before exporting")?
                     .bytes
                     .clone();
-                let path = path(&self.form.archive_path)?;
-                Box::new(move || storage::write_new(&path, &bytes).map(|()| Value::Exported))
+                let input = self.form.archive_path.trim();
+                let destination = (!input.is_empty()).then(|| PathBuf::from(input));
+                Box::new(move || {
+                    storage::capture::save(destination.as_deref(), &bytes).map(Value::CaptureSaved)
+                })
             }
         };
         self.next = self
@@ -238,7 +242,12 @@ impl Files {
                 self.form.saved_names = names;
                 Ok(Accepted::Finished("Local macro names saved.".into()))
             }
-            (Operation::ExportMacro | Operation::ExportArchive, Value::Exported) => Ok(Accepted::Finished("Exported to a new file.".into())),
+            (Operation::ExportMacro, Value::Exported) => Ok(Accepted::Finished("Exported to a new file.".into())),
+            (Operation::ExportArchive, Value::CaptureSaved(path)) => {
+                let message = format!("Saved capture to {}", path.display());
+                self.form.saved_capture = Some(path);
+                Ok(Accepted::Finished(message))
+            }
             _ => Err("File worker returned a result for another operation".into()),
         });
         Some(result)

@@ -1123,15 +1123,15 @@ fn recording_preferences_preserve_unsubmitted_macro_fields() {
     assert_eq!(app.macros.repeat, "23");
 }
 
-fn feature_app(fail_lighting: bool) -> (App, Arc<Mutex<Vec<&'static str>>>) {
+fn disconnected_feature_app(fail_lighting: bool) -> (App, Arc<Mutex<Vec<&'static str>>>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let count = calls.clone();
     let session = memory::demo().unwrap().session().unwrap();
     let mut app = App::new(
         session,
-        Box::new(move |_| {
+        Box::new(move |selected| {
             Ok((
-                "demo".into(),
+                selected.unwrap_or("demo").into(),
                 Executor::spawn(
                     ObservedDevice {
                         memory: memory::demo()?,
@@ -1150,6 +1150,11 @@ fn feature_app(fail_lighting: bool) -> (App, Arc<Mutex<Vec<&'static str>>>) {
     // Drive elapsed time explicitly through Poll, avoiding wall-clock-dependent tests.
     app.config.short_edit_delay = Duration::from_secs(60);
     app.config.auto_save_delay = Duration::from_secs(60);
+    (app, calls)
+}
+
+fn feature_app(fail_lighting: bool) -> (App, Arc<Mutex<Vec<&'static str>>>) {
+    let (mut app, calls) = disconnected_feature_app(fail_lighting);
     let _ = app.update(Message::Read);
     drain(&mut app);
     assert_eq!(
@@ -1571,6 +1576,42 @@ fn failed_file_operation_reopens_a_waiting_window_and_retains_the_draft() {
     assert!(!app.notice.is_empty());
     assert_eq!(app.session.macros().unwrap().draft(), Some(&before));
     assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn capture_exports_to_a_folder_and_survives_local_path_errors_without_rereading() {
+    let (mut app, calls) = feature_app(false);
+    let _ = app.update(Message::Page(Page::Archive));
+    let _ = app.update(Message::Files(files::Message::Capture));
+    drain(&mut app);
+    let directory = file_test_directory("capture-folder");
+    let first = directory.join("byakko-capture-1.json");
+    std::fs::write(&first, b"existing").unwrap();
+    let export = |app: &mut App, path: &std::path::Path| {
+        let _ = app.update(Message::Files(files::Message::ArchivePath(
+            path.to_string_lossy().into(),
+        )));
+        let job = app
+            .files
+            .begin(files::Operation::ExportArchive, &app.session)
+            .unwrap();
+        let _ = app.update(Message::FileComplete(job.run()));
+    };
+    export(&mut app, &first);
+    assert!(app.notice.contains("already exists"), "{}", app.notice);
+    export(&mut app, &directory.join("missing").join("capture.json"));
+    assert!(app.notice.contains("existing folder"), "{}", app.notice);
+    export(&mut app, &directory);
+    let saved = directory.join("byakko-capture-2.json");
+    assert_eq!(app.files.form.saved_capture.as_ref(), Some(&saved));
+    assert!(app.notice.contains(&*saved.to_string_lossy()));
+    assert_eq!(
+        std::fs::read(&saved).unwrap(),
+        app.session.archive().unwrap().captured().unwrap().bytes
+    );
+    assert_eq!(std::fs::read(&first).unwrap(), b"existing");
+    assert_eq!(*calls.lock().unwrap(), ["capture-archive"]);
     std::fs::remove_dir_all(directory).unwrap();
 }
 

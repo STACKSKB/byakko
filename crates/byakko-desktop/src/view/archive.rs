@@ -23,7 +23,8 @@ pub fn view<'a>(
         text("Capture the keyboard's stored configuration for diagnostics. Staged edits are not included."),
         button("Capture current").on_press_maybe((idle && connected).then_some(Message::Capture)),
         column![
-            text_input("New capture file path", &form.archive_path).on_input_maybe(idle.then_some(Message::ArchivePath)),
+            text("Save to an existing folder or enter a new file path. Leave blank to use Byakko’s captures folder."),
+            text_input("Folder or new file path (optional)", &form.archive_path).on_input_maybe(idle.then_some(Message::ArchivePath)),
             button("Save captured file").on_press_maybe((idle && capture.captured().is_some()).then_some(Message::Begin(Operation::ExportArchive))),
         ].spacing(style.spacing.s),
         text("Whole-configuration restore is unavailable in this alpha."),
@@ -33,6 +34,10 @@ pub fn view<'a>(
             "Last successful capture: {} bytes",
             archive.bytes.len()
         )));
+        content = content.push(text(match &form.saved_capture {
+            Some(path) => format!("Saved to {}", path.display()),
+            None => "In memory only. Save before closing Byakko.".to_owned(),
+        }));
     }
     if let CaptureStatus::Failed(problem) = capture.status() {
         let reason = match problem {

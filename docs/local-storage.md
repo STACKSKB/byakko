@@ -14,10 +14,13 @@ If no usable root exists, or
 the directory cannot be created, GUI startup reports an error before opening
 the keyboard. It does not silently put backups in a temporary directory.
 
-Automatic GUI transaction backups go in the `backups` subdirectory. Default
-keymap and full-configuration export paths are `nia87-keymap.json` and
-`nia87-configuration.json` under the data directory. These remain editable in
-the GUI. Exports and backups create new files; an existing file is not replaced.
+Automatic GUI transaction backups go in the `backups` subdirectory.
+In **Diagnostics**, **Capture current** keeps the configuration in memory.
+Choose **Save captured file** to write it to disk. Leave the field blank to
+save under `captures` in the data directory, enter an existing folder for a
+numbered file such as `byakko-capture-1.json`, or enter a complete new file
+path. The screen shows the saved path. If a save fails, change the destination
+and retry without capturing again. Exports never overwrite existing files.
 Macro import/export continues to use the path entered in its file field.
 
 Macro Studio's **Save Labels** stores all50 slot names in

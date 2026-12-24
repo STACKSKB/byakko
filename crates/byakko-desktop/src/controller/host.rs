@@ -16,9 +16,18 @@ struct Intent {
 }
 enum State {
     Idle,
-    Preparing { sampler: Sampler, intent: Intent },
-    Ready { sampler: Sampler, intent: Intent },
-    Attached(Sampler),
+    Preparing {
+        sampler: Sampler,
+        intent: Intent,
+    },
+    Ready {
+        sampler: Sampler,
+        intent: Intent,
+    },
+    Attached {
+        sampler: Sampler,
+        audio_active: Option<bool>,
+    },
 }
 pub enum Outcome {
     None,
@@ -45,6 +54,12 @@ impl Controller {
     }
     pub fn busy(&self) -> bool {
         !matches!(self.state, State::Idle)
+    }
+    pub fn audio_active(&self) -> Option<bool> {
+        match &self.state {
+            State::Attached { audio_active, .. } => *audio_active,
+            _ => None,
+        }
     }
     pub fn preparing(&self) -> bool {
         matches!(self.state, State::Preparing { .. } | State::Ready { .. })
@@ -84,7 +99,7 @@ impl Controller {
         session: &Session,
         worker: &Executor,
     ) -> Result<(), String> {
-        if !matches!(self.state, State::Attached(_)) {
+        if !matches!(self.state, State::Attached { .. }) {
             return Err("Host source is not running".into());
         }
         let setting = form
@@ -106,7 +121,7 @@ impl Controller {
                 Outcome::Failed,
             );
         }
-        if let State::Attached(sampler) = &self.state {
+        if let State::Attached { sampler, .. } = &self.state {
             sampler.stop();
             if let Ok(Event::Failed(reason)) = sampler.try_receive() {
                 problem = problem.or(Some(reason));
@@ -134,7 +149,7 @@ impl Controller {
             Ok(event) => match session.accept_host(event) {
                 HostOutcome::Ignored | HostOutcome::Stopping => {}
                 HostOutcome::Started => {
-                    if let State::Attached(sampler) = &self.state
+                    if let State::Attached { sampler, .. } = &self.state
                         && let Err(reason) = sampler.begin()
                     {
                         return self.stop(session, Some(worker), Some(reason));
@@ -167,7 +182,7 @@ impl Controller {
             State::Idle => return Outcome::None,
             State::Preparing { sampler, .. }
             | State::Ready { sampler, .. }
-            | State::Attached(sampler) => sampler,
+            | State::Attached { sampler, .. } => sampler,
         };
         match sampler.try_receive() {
             Ok(Event::Ready) if matches!(self.state, State::Preparing { .. }) => {
@@ -178,6 +193,11 @@ impl Controller {
                 }
             }
             Ok(Event::Frame(frame)) if session.host().phase() == Phase::Active => {
+                if let State::Attached { audio_active, .. } = &mut self.state
+                    && let byakko_devices::HostFrame::Bands(values) = &frame
+                {
+                    *audio_active = Some(values.iter().any(|&value| value != 0));
+                }
                 if let Some(ticket) = session.host().ticket()
                     && let Err(reason) = worker.send_host_frame(ticket, frame)
                 {
@@ -204,7 +224,10 @@ impl Controller {
                 Ok(request) => request,
                 Err(reason) => return Outcome::Failed(reason),
             };
-            self.state = State::Attached(sampler);
+            self.state = State::Attached {
+                sampler,
+                audio_active: None,
+            };
             if let Err(event) = worker.start_host(request) {
                 let outcome = session.accept_host(event);
                 self.state = State::Idle;

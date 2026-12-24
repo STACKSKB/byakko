@@ -59,6 +59,7 @@ pub struct Form {
     pub expanded: bool,
     pub macro_path: String,
     pub archive_path: String,
+    pub saved_capture: Option<std::path::PathBuf>,
     pub(crate) names: BTreeMap<String, String>,
     pub(crate) saved_names: BTreeMap<String, String>,
     pub(crate) bindings: BTreeMap<String, String>,

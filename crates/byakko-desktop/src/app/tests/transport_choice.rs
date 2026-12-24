@@ -1,6 +1,61 @@
 use super::notifications::{click_text, click_text_at_width, rendered_bounds, rendered_text};
 use super::*;
 
+#[test]
+fn reconnect_waits_for_music_restore_then_reads_the_pinned_keyboard() {
+    for (id, other) in [("receiver", "bluetooth"), ("bluetooth", "receiver")] {
+        let (mut app, calls) = disconnected_feature_app(false);
+        let wireless = || endpoints(&["receiver", "bluetooth"]);
+        app.link.monitor(Discovery::spawn(wireless).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.link.presence() != &wireless() {
+            let _ = app.update(Message::Scan);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let choice = click_text(&app, test_endpoint(id).label);
+        assert!(
+            matches!(choice.as_slice(), [Message::ChooseTransport(selected)] if selected == id)
+        );
+        for message in choice {
+            let _ = app.update(message);
+        }
+        drain(&mut app);
+        assert_eq!(app.link.selected(), Some(id));
+        app.host = Host::new(synthetic_sampler);
+        let _ = app.update(Message::Page(Page::Lighting));
+        let _ = app.update(Message::Lighting(lighting::Message::Mode(
+            lighting::Mode::Host("playback-audio".into()),
+        )));
+        let _ = app.update(Message::Host(host::Message::Start));
+        poll_host_until(&mut app, |app| app.host.audio_active() == Some(false));
+        let text = rendered_text(&app);
+        assert!(text.iter().any(|line| line.contains("No audio levels")));
+        assert!(text.iter().any(|line| line.contains("before reading")));
+        assert!(click_text(&app, "Read / reconnect").is_empty());
+        assert!(click_text(&app, test_endpoint(other).label).is_empty());
+        let _ = app.update(Message::ChooseTransport(other.into()));
+        let _ = app.update(Message::Read);
+        assert_eq!(app.link.selected(), Some(id));
+        let _ = app.update(Message::Host(host::Message::Stop));
+        poll_host_until(&mut app, |app| !app.host.busy());
+        let messages = click_text(&app, "Read / reconnect");
+        assert!(matches!(messages.as_slice(), [Message::Read]));
+        let _ = app.update(Message::Read);
+        drain(&mut app);
+        assert_eq!(app.link.selected(), Some(id));
+        let calls = calls.lock().unwrap();
+        let restored = calls
+            .iter()
+            .position(|call| *call == "host-finish")
+            .unwrap();
+        assert_eq!(
+            &calls[restored + 1..],
+            ["read-lighting", "read-settings", "read-picture"]
+        );
+    }
+}
+
 fn choices() -> Availability {
     endpoints(&["wired", "receiver"])
 }

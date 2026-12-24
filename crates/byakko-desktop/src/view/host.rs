@@ -33,6 +33,7 @@ pub fn view<'a>(
     idle: bool,
     preparing: bool,
     phase: Phase,
+    audio_active: Option<bool>,
     style: &'a UiStyle,
 ) -> Element<'a, Message> {
     if editor.capabilities().host_modes.is_empty() {
@@ -64,6 +65,23 @@ pub fn view<'a>(
         .wrap(),
     ]
     .spacing(style.spacing.s);
+
+    if phase == Phase::Active {
+        if let Some(active) = audio_active {
+            content = content
+                .push(text(if active {
+                    "Playback signal detected."
+                } else {
+                    "No audio levels detected."
+                }))
+                .push(text(
+                    "Play audio on the default output. Silent frames turn the lights off.",
+                ));
+        }
+        content = content.push(text(
+            "Use Stop & restore before reading or switching connections.",
+        ));
+    }
 
     if let Some(mode) = editor
         .capabilities()

@@ -1471,7 +1471,11 @@ impl App {
             }
             Outcome::SettingsLoaded => self.notice = "Settings loaded.".into(),
             Outcome::SettingsSaved => self.notice = "Setting saved and read back.".into(),
-            Outcome::ArchiveCaptured => self.notice = "Diagnostic archive captured.".into(),
+            Outcome::ArchiveCaptured => {
+                self.files.form.saved_capture = None;
+                self.notice =
+                    "Captured in memory. Choose Save captured file to write it to disk.".into();
+            }
             Outcome::ArchiveCaptureFailed(problem) => {
                 self.closing = Closing::Open;
                 self.notice = match problem {
@@ -1804,6 +1808,7 @@ impl App {
                 lighting: &self.lighting,
                 host: &self.host_form,
                 host_preparing: self.host.preparing(),
+                audio_active: self.host.audio_active(),
                 picture: &self.picture,
                 files: &self.files.form,
                 files_busy: self.files.busy(),

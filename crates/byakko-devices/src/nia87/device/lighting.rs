@@ -67,6 +67,19 @@ enum CompletionPolicy {
     TransportAccepted,
 }
 
+impl CompletionPolicy {
+    fn can_use_cache(
+        self,
+        expected: &byakko_protocol::nia87::lighting::Lighting,
+        target: &[u8; 64],
+    ) -> bool {
+        // A host session's active value may only reflect a submitted parameter
+        // change. Even a matching cached value cannot verify restoration.
+        matches!(self, Self::TransportAccepted)
+            && lighting_matches_report(expected, target, expected)
+    }
+}
+
 impl HostLightingSession {
     pub(super) fn start_mode_with(
         selection: Selection<'_>,
@@ -234,7 +247,7 @@ fn apply_lighting_on_device(
         ));
     }
     let target = byakko_protocol::nia87::lighting::write_report(setting).map_err(not_attempted)?;
-    if lighting_matches_report(expected, &target, expected) {
+    if policy.can_use_cache(expected, &target) {
         return Ok(expected.clone());
     }
 
@@ -305,6 +318,16 @@ fn submit_lighting_report(
 #[cfg(test)]
 mod submission_tests {
     use super::*;
+
+    #[test]
+    fn matching_cached_parameters_cannot_complete_a_verified_host_operation() {
+        let mut raw = [0; 64];
+        raw[..8].copy_from_slice(&[0x87, 20, 4, 2, 0, 0, 255, 0]);
+        let cached = byakko_protocol::nia87::lighting::Lighting::decode(&raw).unwrap();
+        let report = lighting_restore_report(&cached);
+        assert!(CompletionPolicy::TransportAccepted.can_use_cache(&cached, &report));
+        assert!(!CompletionPolicy::VerifiedReadback.can_use_cache(&cached, &report));
+    }
 
     #[test]
     fn only_receiver_frames_send_a_length_and_wait_before_each_payload() {

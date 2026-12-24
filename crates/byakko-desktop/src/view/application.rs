@@ -56,6 +56,7 @@ pub struct View<'a> {
     pub lighting: &'a lighting::Form,
     pub host: &'a host::Form,
     pub host_preparing: bool,
+    pub audio_active: Option<bool>,
     pub picture: &'a picture::Form,
     pub files: &'a files::Form,
     pub files_busy: bool,
@@ -968,6 +969,7 @@ fn lighting_workspace<'a>(input: View<'a>) -> Element<'a, Message> {
                 idle,
                 input.host_preparing,
                 input.session.host().phase(),
+                input.audio_active,
                 input.style,
             )
             .map(Message::Host)
