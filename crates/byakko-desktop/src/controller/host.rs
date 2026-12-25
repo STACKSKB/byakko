@@ -1,4 +1,5 @@
 //! Prepare the OS source before startup; core owns the device lifecycle.
+use super::diagnostics::{Run, RunOutcome};
 use super::sampler::{Event, Sampler};
 use crate::form::host::Form;
 use byakko_core::{
@@ -39,6 +40,7 @@ type Prepare = fn(HostSource, ScreenCapture) -> Result<Sampler, String>;
 pub struct Controller {
     state: State,
     prepare: Prepare,
+    last_run: Option<Run>,
 }
 impl Default for Controller {
     fn default() -> Self {
@@ -50,6 +52,15 @@ impl Controller {
         Self {
             state: State::Idle,
             prepare,
+            last_run: None,
+        }
+    }
+    pub fn last_run(&self) -> Option<&Run> {
+        self.last_run.as_ref()
+    }
+    fn record(&mut self, outcome: RunOutcome) {
+        if let Some(run) = &mut self.last_run {
+            run.outcome = outcome;
         }
     }
     pub fn busy(&self) -> bool {
@@ -69,6 +80,7 @@ impl Controller {
         form: &Form,
         session: &mut Session,
         worker: &Executor,
+        transport: Option<&'static str>,
     ) -> Result<(), String> {
         if self.busy() || session.busy() || session.recording() {
             return Err("Finish the current activity first".into());
@@ -81,7 +93,9 @@ impl Controller {
             .iter()
             .find(|mode| Some(&mode.id) == form.mode.as_ref())
             .ok_or("Select a host lighting mode")?;
-        let sampler = (self.prepare)(mode.source, form.screen.clone())?;
+        self.last_run = Some(Run::new(session, transport, mode, form.setting.clone()));
+        let sampler = (self.prepare)(mode.source, form.screen.clone())
+            .inspect_err(|_| self.record(RunOutcome::SourceFailed))?;
         self.state = State::Preparing {
             sampler,
             intent: Intent {
@@ -115,6 +129,11 @@ impl Controller {
         mut problem: Option<String>,
     ) -> Outcome {
         if self.preparing() {
+            self.record(if problem.is_some() {
+                RunOutcome::SourceFailed
+            } else {
+                RunOutcome::Cancelled
+            });
             self.state = State::Idle;
             return problem.map_or(
                 Outcome::Notice("Host lighting cancelled.".into()),
@@ -134,47 +153,59 @@ impl Controller {
         }
         Outcome::None
     }
+    fn worker_disconnected(&mut self, session: &mut Session) -> Outcome {
+        self.record(RunOutcome::WorkerDisconnected);
+        self.state = State::Idle;
+        let _ = session.disconnect();
+        Outcome::Failed("Host lighting worker disconnected; restoration is unverified.".into())
+    }
     pub fn poll(&mut self, session: &mut Session, worker: Option<&Executor>) -> Outcome {
         let Some(worker) = worker else {
             if self.busy() {
-                self.state = State::Idle;
-                let _ = session.disconnect();
-                return Outcome::Failed(
-                    "Host lighting worker disconnected; restoration is unverified.".into(),
-                );
+                return self.worker_disconnected(session);
             }
             return Outcome::None;
         };
         match worker.try_receive_host() {
-            Ok(event) => match session.accept_host(event) {
-                HostOutcome::Ignored | HostOutcome::Stopping => {}
-                HostOutcome::Started => {
-                    if let State::Attached { sampler, .. } = &self.state
-                        && let Err(reason) = sampler.begin()
-                    {
-                        return self.stop(session, Some(worker), Some(reason));
+            Ok(event) => {
+                let ticket = event.ticket;
+                let outcome = session.accept_host(event);
+                if matches!(outcome, HostOutcome::Finished | HostOutcome::Failed(_))
+                    && let Some(run) = &mut self.last_run
+                {
+                    run.worker = worker.take_host_stats(ticket);
+                }
+                match outcome {
+                    HostOutcome::Ignored | HostOutcome::Stopping => {}
+                    HostOutcome::Started => {
+                        self.record(RunOutcome::Started);
+                        if let State::Attached { sampler, .. } = &self.state
+                            && let Err(reason) = sampler.begin()
+                        {
+                            return self.stop(session, Some(worker), Some(reason));
+                        }
+                        return Outcome::Notice("Host lighting is running.".into());
                     }
-                    return Outcome::Notice("Host lighting is running.".into());
+                    HostOutcome::Finished => {
+                        self.record(RunOutcome::Restored);
+                        self.state = State::Idle;
+                        return Outcome::Finished;
+                    }
+                    HostOutcome::Failed(failure) => {
+                        self.record(RunOutcome::Failed {
+                            recovery: failure.recovery.clone(),
+                        });
+                        self.state = State::Idle;
+                        return Outcome::Failed(crate::view::status::apply_failure(
+                            "Could not run host lighting",
+                            &failure,
+                        ));
+                    }
                 }
-                HostOutcome::Finished => {
-                    self.state = State::Idle;
-                    return Outcome::Finished;
-                }
-                HostOutcome::Failed(failure) => {
-                    self.state = State::Idle;
-                    return Outcome::Failed(crate::view::status::apply_failure(
-                        "Could not run host lighting",
-                        &failure,
-                    ));
-                }
-            },
+            }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) if self.busy() => {
-                self.state = State::Idle;
-                let _ = session.disconnect();
-                return Outcome::Failed(
-                    "Host lighting worker disconnected; restoration is unverified.".into(),
-                );
+                return self.worker_disconnected(session);
             }
             Err(TryRecvError::Disconnected) => {}
         }
@@ -222,13 +253,17 @@ impl Controller {
             };
             let request = match session.start_host(&intent.mode, intent.setting) {
                 Ok(request) => request,
-                Err(reason) => return Outcome::Failed(reason),
+                Err(reason) => {
+                    self.record(RunOutcome::StartRejected);
+                    return Outcome::Failed(reason);
+                }
             };
             self.state = State::Attached {
                 sampler,
                 audio_active: None,
             };
             if let Err(event) = worker.start_host(request) {
+                self.record(RunOutcome::StartRejected);
                 let outcome = session.accept_host(event);
                 self.state = State::Idle;
                 return match outcome {

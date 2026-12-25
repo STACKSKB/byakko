@@ -6,9 +6,17 @@ use std::{
 };
 
 pub fn save(destination: Option<&Path>, bytes: &[u8]) -> Result<PathBuf, String> {
+    save_named(destination, bytes, "capture")
+}
+
+pub fn save_report(destination: Option<&Path>, bytes: &[u8]) -> Result<PathBuf, String> {
+    save_named(destination, bytes, "session")
+}
+
+fn save_named(destination: Option<&Path>, bytes: &[u8], kind: &str) -> Result<PathBuf, String> {
     let path = match destination {
         Some(path) => std::path::absolute(path)
-            .map_err(|error| format!("Invalid capture path {}. {error}", path.display()))?,
+            .map_err(|error| format!("Invalid destination {}. {error}", path.display()))?,
         None => {
             let directory = super::user_data_dir()?.join("captures");
             super::create_dir_all_durable(&directory)
@@ -19,7 +27,7 @@ pub fn save(destination: Option<&Path>, bytes: &[u8]) -> Result<PathBuf, String>
     let (path, mut file) = if path.is_dir() {
         let mut index = 1u64;
         loop {
-            let candidate = path.join(format!("byakko-capture-{index}.json"));
+            let candidate = path.join(format!("byakko-{kind}-{index}.json"));
             match File::create_new(&candidate) {
                 Ok(file) => break (candidate, file),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => index += 1,
@@ -34,7 +42,7 @@ pub fn save(destination: Option<&Path>, bytes: &[u8]) -> Result<PathBuf, String>
         .and_then(|()| file.sync_all())
         .map_err(|error| {
             format!(
-                "Capture file {} may be incomplete. Choose another filename and retry. {error}",
+                "File {} may be incomplete. Choose another filename and retry. {error}",
                 path.display()
             )
         })?;
@@ -55,7 +63,7 @@ fn save_error(path: &Path, error: io::Error) -> String {
         _ => "Check the folder and filename, then try again.",
     };
     format!(
-        "Could not save capture at {}. {advice} ({error})",
+        "Could not save file at {}. {advice} ({error})",
         path.display()
     )
 }

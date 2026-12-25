@@ -679,8 +679,17 @@ impl App {
         Task::none()
     }
 
+    fn file_job(
+        &mut self,
+        operation: files::Operation,
+    ) -> Result<crate::controller::files::Job, String> {
+        self.files.begin(operation, &self.session, || {
+            crate::controller::diagnostics::report(&self.session, &self.link, self.host.last_run())
+        })
+    }
+
     fn begin_file(&mut self, operation: files::Operation) -> Task<Message> {
-        match self.files.begin(operation, &self.session) {
+        match self.file_job(operation) {
             Ok(job) => {
                 self.keys.catalog.input = catalog::InputMode::Browse;
                 self.link.invalidate_discovery();
@@ -938,7 +947,14 @@ impl App {
                     .link
                     .executor()
                     .ok_or("Read the keyboard before starting host lighting".to_owned())
-                    .and_then(|worker| self.host.start(&self.host_form, &mut self.session, worker));
+                    .and_then(|worker| {
+                        self.host.start(
+                            &self.host_form,
+                            &mut self.session,
+                            worker,
+                            self.link.selected_label(),
+                        )
+                    });
                 match result {
                     Ok(()) => {
                         self.keys.catalog.input = catalog::InputMode::Browse;

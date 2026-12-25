@@ -6,6 +6,7 @@ use byakko_core::contract::{
     FeatureResult, HostEvent, HostStart, HostTicket, Recovery,
 };
 use host::Host;
+pub use host::{HostFailureStage, HostStats};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -321,6 +322,9 @@ impl Executor {
     }
     pub fn stop_host(&self, ticket: HostTicket, problem: Option<String>) {
         self.host.stop(ticket, problem);
+    }
+    pub fn take_host_stats(&self, ticket: HostTicket) -> Option<HostStats> {
+        self.host.take_stats(ticket)
     }
     pub fn try_receive_host(&self) -> Result<HostEvent, TryRecvError> {
         self.host.receive()

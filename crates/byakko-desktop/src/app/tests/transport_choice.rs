@@ -31,6 +31,7 @@ fn reconnect_waits_for_music_restore_then_reads_the_pinned_keyboard() {
         poll_host_until(&mut app, |app| app.host.audio_active() == Some(false));
         let text = rendered_text(&app);
         assert!(text.iter().any(|line| line.contains("No audio levels")));
+        poll_host_until(&mut app, |_| calls.lock().unwrap().contains(&"host-frame"));
         assert!(text.iter().any(|line| line.contains("before reading")));
         assert!(click_text(&app, "Read / reconnect").is_empty());
         assert!(click_text(&app, test_endpoint(other).label).is_empty());
@@ -44,6 +45,13 @@ fn reconnect_waits_for_music_restore_then_reads_the_pinned_keyboard() {
         let _ = app.update(Message::Read);
         drain(&mut app);
         assert_eq!(app.link.selected(), Some(id));
+        let report = diagnostics::snapshot(&app);
+        let run = &report["last_follow_attempt"];
+        assert_eq!(run["transport"], test_endpoint(id).label);
+        assert_eq!(run["outcome"], "Restored");
+        assert_eq!(run["worker"]["peak_audio_level"], 0);
+        assert_eq!(run["worker"]["nonzero_audio_frames"], 0);
+        assert!(run["worker"]["frames_accepted"].as_u64().unwrap() > 0);
         let calls = calls.lock().unwrap();
         let restored = calls
             .iter()
@@ -53,6 +61,15 @@ fn reconnect_waits_for_music_restore_then_reads_the_pinned_keyboard() {
             &calls[restored + 1..],
             ["read-lighting", "read-settings", "read-picture"]
         );
+        drop(calls);
+        let _ = app.update(Message::ChooseTransport(other.into()));
+        drain(&mut app);
+        let switched = diagnostics::snapshot(&app);
+        assert_eq!(
+            switched["current"]["selected_transport"],
+            test_endpoint(other).label
+        );
+        assert_eq!(&switched["last_follow_attempt"], run);
     }
 }
 

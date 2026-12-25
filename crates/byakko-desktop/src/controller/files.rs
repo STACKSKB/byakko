@@ -22,6 +22,7 @@ pub enum Value {
     SavedLabels(BTreeMap<String, String>),
     Exported,
     CaptureSaved(PathBuf),
+    ReportSaved(PathBuf),
 }
 
 #[derive(Clone, Debug)]
@@ -111,7 +112,12 @@ impl Files {
         self.labels_directory.is_some()
     }
 
-    pub fn begin(&mut self, operation: Operation, session: &Session) -> Result<Job, String> {
+    pub fn begin(
+        &mut self,
+        operation: Operation,
+        session: &Session,
+        report: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Job, String> {
         if self.busy() || session.busy() || session.recording() {
             return Err("Finish the current operation before file work".into());
         }
@@ -159,18 +165,27 @@ impl Files {
                     })
                 }
             }
-            Operation::ExportArchive => {
-                let bytes = session
-                    .archive()
-                    .and_then(|capture| capture.captured())
-                    .ok_or("Capture a configuration before exporting")?
-                    .bytes
-                    .clone();
+            Operation::ExportReport | Operation::ExportArchive => {
                 let input = self.form.archive_path.trim();
                 let destination = (!input.is_empty()).then(|| PathBuf::from(input));
-                Box::new(move || {
-                    storage::capture::save(destination.as_deref(), &bytes).map(Value::CaptureSaved)
-                })
+                if operation == Operation::ExportReport {
+                    let bytes = report()?;
+                    Box::new(move || {
+                        storage::capture::save_report(destination.as_deref(), &bytes)
+                            .map(Value::ReportSaved)
+                    })
+                } else {
+                    let bytes = session
+                        .archive()
+                        .and_then(|capture| capture.captured())
+                        .ok_or("Capture a configuration before exporting")?
+                        .bytes
+                        .clone();
+                    Box::new(move || {
+                        storage::capture::save(destination.as_deref(), &bytes)
+                            .map(Value::CaptureSaved)
+                    })
+                }
             }
         };
         self.next = self
@@ -246,6 +261,11 @@ impl Files {
             (Operation::ExportArchive, Value::CaptureSaved(path)) => {
                 let message = format!("Saved capture to {}", path.display());
                 self.form.saved_capture = Some(path);
+                Ok(Accepted::Finished(message))
+            }
+            (Operation::ExportReport, Value::ReportSaved(path)) => {
+                let message = format!("Saved session report to {}", path.display());
+                self.form.saved_report = Some(path);
                 Ok(Accepted::Finished(message))
             }
             _ => Err("File worker returned a result for another operation".into()),
@@ -333,7 +353,9 @@ mod tests {
     fn import_job(files: &mut Files, session: &Session, path: &Path, document: &Document) -> Job {
         storage::macros::save_new(path, document).unwrap();
         files.form.macro_path = path.display().to_string();
-        files.begin(Operation::ImportMacro, session).unwrap()
+        files
+            .begin(Operation::ImportMacro, session, || unreachable!())
+            .unwrap()
     }
     fn accept(files: &mut Files, session: &mut Session, job: Job) -> Accepted {
         files
@@ -407,7 +429,9 @@ mod tests {
         let corrupt = directory.join("corrupt.json");
         fs::write(&corrupt, b"{").unwrap();
         files.form.macro_path = corrupt.display().to_string();
-        let job = files.begin(Operation::ImportMacro, &session).unwrap();
+        let job = files
+            .begin(Operation::ImportMacro, &session, || unreachable!())
+            .unwrap();
         assert!(files.accept(job.run(), &mut session).unwrap().is_err());
         assert_eq!(session.macros().unwrap().draft(), draft.as_ref());
         assert_eq!(files.form.names, names);
@@ -423,7 +447,9 @@ mod tests {
         files.form.macro_path = path.display().to_string();
         files.form.rename("Greeting", "Saved greeting".into());
         let draft = session.macros().unwrap().draft().cloned();
-        let job = files.begin(Operation::ExportMacro, &session).unwrap();
+        let job = files
+            .begin(Operation::ExportMacro, &session, || unreachable!())
+            .unwrap();
         let completion = job.run();
         session.disconnect().unwrap();
         assert!(matches!(
@@ -436,7 +462,9 @@ mod tests {
         assert_eq!(Some(&stored.program), draft.as_ref());
         let before = fs::read(&path).unwrap();
         files.form.rename("Greeting", "Must not replace".into());
-        let job = files.begin(Operation::ExportMacro, &session).unwrap();
+        let job = files
+            .begin(Operation::ExportMacro, &session, || unreachable!())
+            .unwrap();
         assert!(files.accept(job.run(), &mut session).unwrap().is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(!files.busy());
@@ -487,23 +515,31 @@ mod tests {
         let directory = directory();
         let mut files = Files::new(&session, Some(directory.clone()));
         assert!(files.needs_labels());
-        let job = files.begin(Operation::LoadLabels, &session).unwrap();
+        let job = files
+            .begin(Operation::LoadLabels, &session, || unreachable!())
+            .unwrap();
         accept(&mut files, &mut session, job);
         assert!(!files.needs_labels());
         assert!(!files.form.labels_dirty());
         files.form.rename("Greeting", "First".into());
-        let job = files.begin(Operation::SaveLabels, &session).unwrap();
+        let job = files
+            .begin(Operation::SaveLabels, &session, || unreachable!())
+            .unwrap();
         files.form.rename("Greeting", "Newer".into());
         accept(&mut files, &mut session, job);
         assert_eq!(files.form.name("Greeting"), "Newer");
         assert!(files.form.labels_dirty());
         assert_eq!(files.form.saved_names["Greeting"], "First");
         let mut reopened = Files::new(&session, Some(directory.clone()));
-        let job = reopened.begin(Operation::LoadLabels, &session).unwrap();
+        let job = reopened
+            .begin(Operation::LoadLabels, &session, || unreachable!())
+            .unwrap();
         accept(&mut reopened, &mut session, job);
         assert_eq!(reopened.form.name("Greeting"), "First");
         assert!(!reopened.form.labels_dirty());
-        let job = files.begin(Operation::SaveLabels, &session).unwrap();
+        let job = files
+            .begin(Operation::SaveLabels, &session, || unreachable!())
+            .unwrap();
         accept(&mut files, &mut session, job);
         assert!(!files.form.labels_dirty());
         let directory = files.labels_directory.as_ref().unwrap();

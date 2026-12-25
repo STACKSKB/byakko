@@ -1,5 +1,6 @@
 pub mod autosave;
 pub mod connection;
+pub mod diagnostics;
 pub mod discovery;
 pub mod files;
 pub mod host;

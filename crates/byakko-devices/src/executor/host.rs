@@ -4,7 +4,46 @@ use byakko_core::contract::HostEventKind;
 use std::{
     collections::VecDeque,
     sync::{Condvar, Mutex},
+    time::Instant,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum HostFailureStage {
+    Start,
+    Frame,
+    Parameters,
+    StopInput,
+}
+
+/// Aggregate device calls for one host session. Audio levels cover attempted band frames.
+#[derive(Default, Debug, serde::Serialize)]
+pub struct HostStats {
+    pub start_ms: u64,
+    pub streaming_ms: u64,
+    pub restore_ms: u64,
+    pub frames_attempted: u64,
+    pub frames_accepted: u64,
+    pub frames_replaced: u64,
+    pub longest_send_ms: u64,
+    pub nonzero_audio_frames: u64,
+    pub peak_audio_level: u8,
+    pub parameter_updates_accepted: u64,
+    pub last_accepted_setting: Option<byakko_core::model::lighting::Setting>,
+    pub failure_stage: Option<HostFailureStage>,
+    pub restored: bool,
+    pub recovery: Option<Recovery>,
+}
+
+impl HostStats {
+    fn attempt(&mut self, frame: &crate::HostFrame) {
+        self.frames_attempted += 1;
+        if let crate::HostFrame::Bands(values) = frame {
+            let peak = values.iter().copied().max().unwrap_or_default();
+            self.nonzero_audio_frames += u64::from(peak != 0);
+            self.peak_audio_level = self.peak_audio_level.max(peak);
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Host {
@@ -40,6 +79,9 @@ mod tests {
         fn update_parameters(&mut self, setting: lighting::Setting) -> Result<(), String> {
             assert_eq!(setting.brightness, Some(3));
             self.events.send("parameters").unwrap();
+            if self.fault == "parameters" {
+                return Err("private input".into());
+            }
             Ok(())
         }
         fn finish(self: Box<Self>) -> Result<lighting::Snapshot, ApplyFailure> {
@@ -165,6 +207,51 @@ mod tests {
             matches!(event(&worker).kind, HostEventKind::Finished { restored: Ok(snapshot), problem: None } if snapshot == expected)
         );
         assert!(events.try_recv().is_err());
+        let stats = worker.take_host_stats(ticket).unwrap();
+        assert_eq!(stats.parameter_updates_accepted, 1);
+        assert_eq!(stats.last_accepted_setting, Some(update(3).setting));
+        assert_eq!(stats.frames_accepted, 1);
+        assert_eq!(stats.nonzero_audio_frames, 0);
+    }
+    #[test]
+    fn failed_update_retains_initial_setting_and_excludes_error_text() {
+        let (worker, mut start, events, release) = fixture("parameters");
+        let ticket = start.ticket;
+        let initial = lighting::Setting {
+            effect: "music".into(),
+            brightness: Some(2),
+            speed: None,
+            option: None,
+            color: None,
+        };
+        start.setting = Some(initial.clone());
+        worker.start_host(start).unwrap();
+        assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), "start");
+        worker
+            .update_host(byakko_core::contract::HostUpdate {
+                ticket,
+                setting: lighting::Setting {
+                    brightness: Some(3),
+                    ..initial.clone()
+                },
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(event(&worker).kind, HostEventKind::Started));
+        assert!(matches!(
+            event(&worker).kind,
+            HostEventKind::Finished { .. }
+        ));
+        let stats = worker.take_host_stats(ticket).unwrap();
+        assert_eq!(stats.failure_stage, Some(HostFailureStage::Parameters));
+        assert_eq!(stats.last_accepted_setting, Some(initial));
+        assert_eq!(stats.parameter_updates_accepted, 0);
+        assert!(stats.restored);
+        assert!(
+            !serde_json::to_string(&stats)
+                .unwrap()
+                .contains("private input")
+        );
     }
     #[test]
     fn startup_stop_restores_without_frames_or_draining_notifications() {
@@ -194,6 +281,9 @@ mod tests {
             matches!(event(&worker).kind, HostEventKind::Finished { restored: Ok(_), problem: Some(problem) } if problem == "sampler failed")
         );
         assert!(worker.start_host(start).is_err());
+        let stats = worker.take_host_stats(ticket).unwrap();
+        assert_eq!(stats.failure_stage, Some(HostFailureStage::StopInput));
+        assert_eq!(stats.frames_attempted, 0);
     }
     #[test]
     fn startup_frames_coalesce_to_one_latest_frame() {
@@ -203,12 +293,12 @@ mod tests {
         assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), "start");
         for value in 1..=3 {
             worker
-                .send_host_frame(ticket, crate::HostFrame::Rgb([value; 3]))
+                .send_host_frame(ticket, crate::HostFrame::Bands(vec![9 - value, value]))
                 .unwrap();
         }
         assert_eq!(
             worker.host.state.lock().unwrap().frame,
-            Some(crate::HostFrame::Rgb([3; 3]))
+            Some(crate::HostFrame::Bands(vec![6, 3]))
         );
         release.send(()).unwrap();
         assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), "frame");
@@ -223,6 +313,17 @@ mod tests {
                 problem: None
             }
         ));
+        let mut wrong = ticket;
+        wrong.operation += 1;
+        assert!(worker.take_host_stats(wrong).is_none());
+        let stats = worker.take_host_stats(ticket).unwrap();
+        assert_eq!(stats.frames_replaced, 2);
+        assert_eq!(stats.frames_attempted, 1);
+        assert_eq!(stats.frames_accepted, 1);
+        assert_eq!(stats.nonzero_audio_frames, 1);
+        assert_eq!(stats.peak_audio_level, 6);
+        assert!(stats.restored);
+        assert!(worker.take_host_stats(ticket).is_none());
     }
     #[test]
     fn queued_stop_problem_survives_generation_change_during_startup() {
@@ -286,6 +387,21 @@ mod tests {
                 _ => panic!("missing terminal event"),
             }
             assert!(worker.try_receive_host().is_err());
+            let stats = worker.take_host_stats(ticket).unwrap();
+            assert_eq!(
+                stats.failure_stage,
+                match fault {
+                    "start panic" => Some(HostFailureStage::Start),
+                    "finish panic" => None,
+                    _ => Some(HostFailureStage::Frame),
+                }
+            );
+            assert_eq!(stats.frames_attempted, u64::from(stats.restored));
+            assert_eq!(stats.frames_accepted, 0);
+            assert_eq!(
+                stats.recovery,
+                (!stats.restored).then_some(Recovery::Unverified)
+            );
             assert!(
                 worker
                     .send_host_frame(ticket, crate::HostFrame::Rgb([3; 3]))
@@ -296,6 +412,8 @@ mod tests {
 }
 #[derive(Default)]
 struct State {
+    stats: Option<(HostTicket, HostStats)>,
+    frames_replaced: u64,
     ticket: Option<HostTicket>,
     latest: Option<(u64, u64)>,
     frame: Option<crate::HostFrame>,
@@ -335,6 +453,8 @@ impl Host {
             ));
         }
         state.latest = Some(token);
+        state.stats = None;
+        state.frames_replaced = 0;
         state.ticket = Some(ticket);
         state.stop = None;
         state.frame = None;
@@ -359,7 +479,9 @@ impl Host {
         {
             return Err("Host lighting is not accepting frames".into());
         }
-        state.frame = Some(frame);
+        if state.frame.replace(frame).is_some() {
+            state.frames_replaced += 1;
+        }
         self.changed.notify_one();
         Ok(())
     }
@@ -408,13 +530,26 @@ impl Host {
         }
         Ok(event)
     }
-    fn emit(&self, event: HostEvent) {
+    pub(super) fn take_stats(&self, ticket: HostTicket) -> Option<HostStats> {
         let mut state = self.state.lock().unwrap();
-        // One reservation has at most Started and Finished. Neither requires a reader.
+        if state.stats.as_ref()?.0 != ticket {
+            return None;
+        }
+        state.stats.take().map(|(_, stats)| stats)
+    }
+    fn finish(&self, event: HostEvent, mut stats: HostStats) {
+        let mut state = self.state.lock().unwrap();
+        stats.frames_replaced = state.frames_replaced;
+        state.stats = Some((event.ticket, stats));
         state.events.push_back(event);
     }
     pub(super) fn reject(&self, ticket: HostTicket, message: &str, recovery: Recovery) {
-        self.emit(rejected(ticket, message, recovery));
+        let stats = HostStats {
+            failure_stage: Some(HostFailureStage::Start),
+            recovery: Some(recovery.clone()),
+            ..HostStats::default()
+        };
+        self.finish(rejected(ticket, message, recovery), stats);
     }
     pub(super) fn run(
         &self,
@@ -432,6 +567,8 @@ impl Host {
             );
             return;
         }
+        let initial = start.setting.clone();
+        let clock = Instant::now();
         let started = catch_unwind(AssertUnwindSafe(|| {
             device.start_host_lighting(start.mode, start.setting, &start.expected, backup)
         }))
@@ -441,20 +578,31 @@ impl Host {
                 recovery: Recovery::Unverified,
             })
         });
+        let mut stats = HostStats {
+            start_ms: clock.elapsed().as_millis() as u64,
+            ..HostStats::default()
+        };
         let mut activity = match started {
             Ok(activity) => activity,
             Err(error) => {
-                self.emit(HostEvent {
-                    ticket,
-                    kind: HostEventKind::Finished {
-                        restored: Err(error),
-                        problem: None,
+                stats.failure_stage = Some(HostFailureStage::Start);
+                stats.recovery = Some(error.recovery.clone());
+                self.finish(
+                    HostEvent {
+                        ticket,
+                        kind: HostEventKind::Finished {
+                            restored: Err(error),
+                            problem: None,
+                        },
                     },
-                });
+                    stats,
+                );
                 return;
             }
         };
-        self.emit(HostEvent {
+        stats.last_accepted_setting = initial;
+        let stream = Instant::now();
+        self.state.lock().unwrap().events.push_back(HostEvent {
             ticket,
             kind: HostEventKind::Started,
         });
@@ -483,14 +631,41 @@ impl Host {
             };
             match frame {
                 None => break None,
-                Some(Err(problem)) => break problem,
+                Some(Err(problem)) => {
+                    if problem.is_some() {
+                        stats.failure_stage = Some(HostFailureStage::StopInput);
+                    }
+                    break problem;
+                }
                 Some(Ok(input)) => {
-                    let result = catch_unwind(AssertUnwindSafe(|| match input {
-                        Input::Frame(frame) => activity.send_frame(frame),
-                        Input::Parameters(setting) => activity.update_parameters(setting),
-                    }))
-                    .unwrap_or_else(|_| Err("Host lighting frame panicked".into()));
+                    let (stage, result) = match input {
+                        Input::Frame(frame) => {
+                            stats.attempt(&frame);
+                            let send = Instant::now();
+                            let result =
+                                catch_unwind(AssertUnwindSafe(|| activity.send_frame(frame)));
+                            stats.longest_send_ms =
+                                stats.longest_send_ms.max(send.elapsed().as_millis() as u64);
+                            if matches!(result, Ok(Ok(()))) {
+                                stats.frames_accepted += 1;
+                            }
+                            (HostFailureStage::Frame, result)
+                        }
+                        Input::Parameters(setting) => {
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                activity.update_parameters(setting.clone())
+                            }));
+                            if matches!(result, Ok(Ok(()))) {
+                                stats.parameter_updates_accepted += 1;
+                                stats.last_accepted_setting = Some(setting);
+                            }
+                            (HostFailureStage::Parameters, result)
+                        }
+                    };
+                    let result =
+                        result.unwrap_or_else(|_| Err("Host lighting frame panicked".into()));
                     if let Err(problem) = result {
+                        stats.failure_stage = Some(stage);
                         break Some(problem);
                     }
                 }
@@ -502,15 +677,23 @@ impl Host {
             state.frame = None;
             state.setting = None;
         }
+        stats.streaming_ms = stream.elapsed().as_millis() as u64;
+        let restore = Instant::now();
         let restored = catch_unwind(AssertUnwindSafe(|| activity.finish())).unwrap_or_else(|_| {
             Err(ApplyFailure {
                 message: "Host lighting restoration panicked".into(),
                 recovery: Recovery::Unverified,
             })
         });
-        self.emit(HostEvent {
-            ticket,
-            kind: HostEventKind::Finished { restored, problem },
-        });
+        stats.restore_ms = restore.elapsed().as_millis() as u64;
+        stats.restored = restored.is_ok();
+        stats.recovery = restored.as_ref().err().map(|error| error.recovery.clone());
+        self.finish(
+            HostEvent {
+                ticket,
+                kind: HostEventKind::Finished { restored, problem },
+            },
+            stats,
+        );
     }
 }

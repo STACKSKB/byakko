@@ -8,7 +8,7 @@ use crate::{
 use byakko_core::library::archive::{Capture, CaptureProblem, CaptureStatus};
 use iced::{
     Element,
-    widget::{column, text},
+    widget::{column, row, text},
 };
 
 pub fn view<'a>(
@@ -19,16 +19,33 @@ pub fn view<'a>(
     style: &'a UiStyle,
 ) -> Element<'a, Message> {
     let mut content = column![
-        text("Diagnostic capture").size(style.type_scale.section_title),
-        text("Capture the keyboard's stored configuration for diagnostics. Staged edits are not included."),
-        button("Capture current").on_press_maybe((idle && connected).then_some(Message::Capture)),
-        column![
-            text("Save to an existing folder or enter a new file path. Leave blank to use Byakko’s captures folder."),
-            text_input("Folder or new file path (optional)", &form.archive_path).on_input_maybe(idle.then_some(Message::ArchivePath)),
-            button("Save captured file").on_press_maybe((idle && capture.captured().is_some()).then_some(Message::Begin(Operation::ExportArchive))),
-        ].spacing(style.spacing.s),
-        text("Whole-configuration restore is unavailable in this alpha."),
+        text("Save to an existing folder or enter a new file path. Leave blank to use Byakko’s captures folder."),
+        text_input("Folder or new file path (optional)", &form.archive_path).on_input_maybe(idle.then_some(Message::ArchivePath)),
+        text("Session report").size(style.type_scale.section_title),
+        text("For lighting issues, stop Follow before saving. Includes connection, lighting settings and the last Follow attempt. No audio, screen images, key bindings or macros."),
+        button("Save session report").on_press_maybe(idle.then_some(Message::Begin(Operation::ExportReport))),
     ].spacing(style.spacing.m);
+    if let Some(path) = &form.saved_report {
+        content = content.push(text(format!("Last report saved to {}", path.display())));
+    }
+    content = content.extend([
+        text("Diagnostic capture")
+            .size(style.type_scale.section_title)
+            .into(),
+        text("Includes stored key bindings and macros. Staged edits are excluded.").into(),
+        row![
+            button("Capture current")
+                .on_press_maybe((idle && connected).then_some(Message::Capture)),
+            button("Save captured file").on_press_maybe(
+                (idle && capture.captured().is_some())
+                    .then_some(Message::Begin(Operation::ExportArchive))
+            ),
+        ]
+        .spacing(style.spacing.s)
+        .wrap()
+        .into(),
+        text("Whole-configuration restore is unavailable in this alpha.").into(),
+    ]);
     if let Some(archive) = capture.captured() {
         content = content.push(text(format!(
             "Last successful capture: {} bytes",

@@ -9,6 +9,8 @@ description = "Iced desktop adapter for the portable Byakko application model"
 [dependencies]
 byakko-core = { path = "../byakko-core" }
 byakko-devices = { path = "../byakko-devices" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 iced = { version = "=0.14.0", default-features = false, features = ["tiny-skia", "smol", "x11", "wayland", "advanced"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

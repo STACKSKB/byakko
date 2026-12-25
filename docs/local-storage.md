@@ -15,13 +15,34 @@ the directory cannot be created, GUI startup reports an error before opening
 the keyboard. It does not silently put backups in a temporary directory.
 
 Automatic GUI transaction backups go in the `backups` subdirectory.
-In **Diagnostics**, **Capture current** keeps the configuration in memory.
-Choose **Save captured file** to write it to disk. Leave the field blank to
+Macro import/export uses the path entered in its file field.
+
+## Diagnostics
+
+For Music Follow or Screen Follow issues, reproduce the problem, stop Follow
+and choose **Diagnostics → Save session report** before closing Byakko.
+This works offline and does not read or change the keyboard. Only the latest
+attempt is retained. Save a report after each mode or connection you test.
+
+The report (`byakko-session-1.json`, then the next available number) includes
+the app version, OS, current connection and cached feature status. It records
+the transport, lighting settings and backlight state known at startup, plus
+timings, frame counts, parameter changes, failures and restoration results.
+Missing values mean the information was unavailable. Audio levels summarize
+attempted band frames. Replaced frames were superseded while waiting to send.
+An accepted frame means the host send call succeeded. Only a visual check can
+confirm LED output. The report excludes audio recordings, sampled screen colors,
+device paths, free-form error messages, key bindings and macros.
+
+For a full configuration, **Capture current** keeps the keyboard's stored
+configuration in memory, including key bindings and macros. Review it before
+sharing. Choose **Save captured file** to write it to disk.
+
+Both exports share a destination field. Leave the field blank to
 save under `captures` in the data directory, enter an existing folder for a
 numbered file such as `byakko-capture-1.json`, or enter a complete new file
 path. The screen shows the saved path. If a save fails, change the destination
 and retry without capturing again. Exports never overwrite existing files.
-Macro import/export continues to use the path entered in its file field.
 
 Macro Studio's **Save Labels** stores all50 slot names in
 `macro-labels/nia87/label-NNNNNNNNNNNNNNNNNNNN.json`. These are local per-slot

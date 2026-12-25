@@ -65,6 +65,9 @@ impl Connection {
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_ref().map(|endpoint| endpoint.id.as_str())
     }
+    pub fn selected_label(&self) -> Option<&'static str> {
+        self.selected.as_ref().map(|endpoint| endpoint.label)
+    }
     #[cfg(target_os = "linux")]
     pub fn selected_bus(&self) -> Option<Bus> {
         self.selected.as_ref().map(|endpoint| endpoint.bus)

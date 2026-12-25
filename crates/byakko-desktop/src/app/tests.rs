@@ -1,4 +1,5 @@
 use super::*;
+mod diagnostics;
 mod looks;
 mod macros_workspace;
 mod navigation;
@@ -230,6 +231,12 @@ fn host_messages_prepare_stream_restore_on_stop_and_preserve_other_drafts() {
         lighting.as_ref()
     );
     assert_eq!(app.session.picture().unwrap().baseline(), picture.as_ref());
+    let report = diagnostics::snapshot(&app);
+    let run = &report["last_follow_attempt"];
+    assert_eq!(run["mode"], "screen-average");
+    assert_eq!(run["outcome"], "Restored");
+    assert!(run["worker"]["frames_accepted"].as_u64().unwrap() > 0);
+    assert!(!report.to_string().contains("[12,34,56]"));
     let calls = calls.lock().unwrap();
     assert_eq!(
         calls.iter().filter(|call| **call == "host-start").count(),
@@ -285,6 +292,10 @@ fn music_parameters_apply_while_streaming_and_stop_restores_original_lighting() 
     );
     let _ = app.update(Message::Host(host::Message::Stop));
     poll_host_until(&mut app, |app| !app.host.busy());
+    let report = diagnostics::snapshot(&app);
+    let stats = &report["last_follow_attempt"]["worker"];
+    assert!(stats["parameter_updates_accepted"].as_u64().unwrap() > 0);
+    assert_eq!(stats["last_accepted_setting"]["brightness"], 4);
     assert_eq!(
         app.session.lighting().unwrap().baseline(),
         baseline.as_ref()
@@ -338,6 +349,14 @@ fn host_preparation_failure_and_cancellation_never_start_the_device() {
         assert!(!app.host.busy());
         assert!(app.session.host().is_idle());
         assert!(calls.lock().unwrap().is_empty());
+        let report = diagnostics::snapshot(&app);
+        let run = &report["last_follow_attempt"];
+        assert_eq!(
+            run["outcome"],
+            if fail { "SourceFailed" } else { "Cancelled" }
+        );
+        assert!(run["worker"].is_null());
+        assert!(!report.to_string().contains("preparation failure"));
     }
 }
 
@@ -354,6 +373,11 @@ fn host_sampler_failure_restores_lighting_and_retains_the_error() {
     let _ = app.update(Message::Host(host::Message::Start));
     poll_host_until(&mut app, |app| !app.host.busy());
     assert!(app.notice.contains("Injected capture failure"));
+    let report = diagnostics::snapshot(&app);
+    let run = &report["last_follow_attempt"];
+    assert_eq!(run["worker"]["failure_stage"], "StopInput");
+    assert_eq!(run["outcome"]["Failed"]["recovery"], "Verified");
+    assert!(!report.to_string().contains("Injected capture failure"));
     assert!(app.notice.contains("The previous settings were restored."));
     assert_eq!(app.closing, Closing::Open);
     assert_eq!(app.session.lighting().unwrap().status(), &Status::Ready);
@@ -390,6 +414,11 @@ fn host_close_waits_for_restoration_and_reopens_on_unknown_restore() {
             assert_eq!(app.closing, Closing::Open);
             assert!(app.session.requires_manual_read());
             assert!(app.notice.contains("restoration read failure"));
+            let report = diagnostics::snapshot(&app);
+            assert_eq!(report["current"]["manual_read_required"], true);
+            let run = &report["last_follow_attempt"];
+            assert_eq!(run["worker"]["restored"], false);
+            assert_eq!(run["outcome"]["Failed"]["recovery"], "Unverified");
         } else {
             assert_eq!(app.closing, Closing::ConfirmDiscard);
         }
@@ -1535,10 +1564,7 @@ fn file_completion_survives_close_and_import_stages_only_the_selected_draft() {
     let _ = app.update(Message::Files(files::Message::MacroPath(
         path.to_string_lossy().into(),
     )));
-    let job = app
-        .files
-        .begin(files::Operation::ImportMacro, &app.session)
-        .unwrap();
+    let job = app.file_job(files::Operation::ImportMacro).unwrap();
     let _ = app.update(Message::Page(Page::Settings));
     let _ = app.update(Message::Macros(macros::Message::Repeat("22".into())));
     assert_ne!(app.page, Page::Settings);
@@ -1565,10 +1591,7 @@ fn failed_file_operation_reopens_a_waiting_window_and_retains_the_draft() {
     std::fs::write(&path, b"keep me").unwrap();
     let before = app.session.macros().unwrap().draft().unwrap().clone();
     app.files.form.macro_path = path.to_string_lossy().into();
-    let job = app
-        .files
-        .begin(files::Operation::ExportMacro, &app.session)
-        .unwrap();
+    let job = app.file_job(files::Operation::ExportMacro).unwrap();
     let _ = app.update(Message::Close);
     assert_eq!(app.closing, Closing::Waiting);
     let _ = app.update(Message::FileComplete(job.run()));
@@ -1592,10 +1615,7 @@ fn capture_exports_to_a_folder_and_survives_local_path_errors_without_rereading(
         let _ = app.update(Message::Files(files::Message::ArchivePath(
             path.to_string_lossy().into(),
         )));
-        let job = app
-            .files
-            .begin(files::Operation::ExportArchive, &app.session)
-            .unwrap();
+        let job = app.file_job(files::Operation::ExportArchive).unwrap();
         let _ = app.update(Message::FileComplete(job.run()));
     };
     export(&mut app, &first);
@@ -1628,10 +1648,7 @@ fn archive_navigation_is_passive_and_explicit_capture_exports_raw_bytes() {
     let directory = file_test_directory("archive");
     let path = directory.join("capture.json");
     app.files.form.archive_path = path.to_string_lossy().into();
-    let job = app
-        .files
-        .begin(files::Operation::ExportArchive, &app.session)
-        .unwrap();
+    let job = app.file_job(files::Operation::ExportArchive).unwrap();
     let _ = app.update(Message::FileComplete(job.run()));
     assert_eq!(
         std::fs::read(&path).unwrap(),
