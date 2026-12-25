@@ -35,6 +35,7 @@ retains the checksum and offsets used on the cable. There is no receiver relay.
 | Prefix | Handling |
 | --- | --- |
 | `06 55` | Send one command. For a getter, receive one reply. Scalar replies carry the opcode. Matrix, macro and picture pages use all 64 bytes as data. |
+| `06 56` | Stream a lighting frame. The body starts with `0C 0D` for music or `0C 0E` for screen. |
 | `06 66` | Decode the first three event bytes using the existing onboard notification rules. Ignore activity markers. |
 | `06 88` | An echoed command indicates an unavailable controller. Press a key and retry manually. |
 
@@ -56,14 +57,17 @@ awake. Stop requests restoration of the saved lighting and checks the readback.
 If restoration cannot be confirmed, wake the keyboard and use Read / reconnect
 to inspect its state.
 
-Bluetooth streaming has no physical validation yet. The implementation uses
-the existing `06 55` HID envelope for a single `56 0C`-prefixed command per
-frame. Screen uses a checksummed RGB header with a zero fourth color byte.
-Music packs two bands per byte without a checksum. The driver request format
-supports the prefix and packing, but the final HID wrapping and screen
-checksum placement are inferred. Frames listen for errors for 30 ms before
-accepting the next sample. A negative echo or unexpected command reply stops
-streaming. Mode changes and restoration retain normal configuration timing.
+The native driver's Bluetooth frame builders use `56` in the same position
+where configuration commands use `55`. The Bluetooth HID writer adds report
+ID `06` once. Music packs two bands per byte, low nibble first, without a
+checksum. Screen uses a checksummed RGB header. The corrected frame layout,
+including the screen checksum position, still needs physical verification.
+
+The playback indicator describes levels sampled from the computer. It cannot
+confirm that the keyboard displayed a frame. Each frame waits up to 30 ms
+for errors. A negative echo or unexpected command reply stops streaming.
+Starting a mode and restoring the previous lighting use configuration commands
+and verify the settings by readback. There is no per-frame readback.
 
 ## Hardware coverage
 

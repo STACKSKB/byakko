@@ -34,20 +34,19 @@ impl Frame {
         (length, payload)
     }
 
-    /// Experimental Bluetooth command body. The raw driver request adds
-    /// 56 0C before checksum insertion. Only unused music padding is omitted
-    /// to fit the existing 64-byte command inside the numbered HID report.
+    /// Body after the Bluetooth report ID and stream marker (06 56).
+    /// 0C precedes the lighting opcode and participates in the screen checksum.
     pub fn bluetooth(self) -> [u8; 64] {
         let mut payload = [0; 64];
-        payload[..2].copy_from_slice(&[0x56, 0x0c]);
+        payload[0] = 0x0c;
         match self {
             Self::Screen(rgb) => {
-                payload[2] = 0x0e;
-                payload[3..6].copy_from_slice(&rgb);
+                payload[1] = 0x0e;
+                payload[2..5].copy_from_slice(&rgb);
                 // Match the captured RGB sample's zero fourth color byte.
                 bit7(&mut payload);
             }
-            Self::Music(bands) => payload[2..35].copy_from_slice(&packed_music(bands)),
+            Self::Music(bands) => payload[1..34].copy_from_slice(&packed_music(bands)),
         }
         payload
     }
@@ -96,25 +95,22 @@ mod tests {
 
     #[test]
     fn bluetooth_screen_checksums_the_prefixed_header_inside_the_hid_envelope() {
-        let report = crate::nia87::bluetooth::command(&Frame::Screen([1, 2, 3]).bluetooth());
-        assert_eq!(
-            &report[..10],
-            &[6, 0x55, 0x56, 0x0c, 0x0e, 1, 2, 3, 0, 0x89]
-        );
+        let report = crate::nia87::bluetooth::host_frame(&Frame::Screen([1, 2, 3]).bluetooth());
+        assert_eq!(&report[..10], &[6, 0x56, 0x0c, 0x0e, 1, 2, 3, 0, 0, 0xdf]);
         assert_eq!(&report[10..], &[0; 56]);
     }
 
     #[test]
     fn bluetooth_music_preserves_all_pairs_and_tail_without_a_checksum() {
         let bands = std::array::from_fn(|i| (i % 16) as u8);
-        let report = crate::nia87::bluetooth::command(&Frame::Music(bands).bluetooth());
-        assert_eq!(&report[..5], &[6, 0x55, 0x56, 0x0c, 0x0d]);
+        let report = crate::nia87::bluetooth::host_frame(&Frame::Music(bands).bluetooth());
+        assert_eq!(&report[..4], &[6, 0x56, 0x0c, 0x0d]);
         assert_eq!(
-            &report[5..21],
+            &report[4..20],
             &[0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe].repeat(2)
         );
-        assert_eq!(&report[21..37], &bands[16..]);
-        assert_eq!(&report[37..], &[0; 29]);
+        assert_eq!(&report[20..36], &bands[16..]);
+        assert_eq!(&report[36..], &[0; 30]);
     }
 
     #[test]

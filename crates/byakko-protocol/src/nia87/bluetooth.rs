@@ -8,8 +8,17 @@ pub const REPORT_LEN: usize = 66;
 pub type Report = [u8; REPORT_LEN];
 
 pub fn command(payload: &[u8; 64]) -> Report {
+    output(0x55, payload)
+}
+
+/// The stream marker occupies the same HID byte as the command marker.
+pub fn host_frame(payload: &[u8; 64]) -> Report {
+    output(0x56, payload)
+}
+
+fn output(marker: u8, payload: &[u8; 64]) -> Report {
     let mut report = [0; REPORT_LEN];
-    report[..2].copy_from_slice(&[REPORT_ID, 0x55]);
+    report[..2].copy_from_slice(&[REPORT_ID, marker]);
     report[2..].copy_from_slice(payload);
     report
 }

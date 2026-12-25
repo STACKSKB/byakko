@@ -72,16 +72,18 @@ pub(super) fn read(device: &BluetoothDevice, request: &[u8; 64]) -> Result<[u8; 
 }
 
 pub(super) fn send_setter(device: &BluetoothDevice, payload: &[u8; 64]) -> Result<()> {
-    send_output(device, payload, SETTER_WAIT)
-}
-
-pub(super) fn send_frame(device: &BluetoothDevice, payload: &[u8; 64]) -> Result<()> {
-    send_output(device, payload, FRAME_WAIT)
-}
-
-fn send_output(device: &BluetoothDevice, payload: &[u8; 64], timeout: Duration) -> Result<()> {
     device.write_report(&wire::command(payload))?;
-    let response = receive(timeout, |wait| device.read_report(wait))?;
+    let response = receive(SETTER_WAIT, |wait| device.read_report(wait))?;
+    Ok(wire::setter_result(payload, response)?)
+}
+
+pub(super) fn send_frame(
+    payload: &[u8; 64],
+    write: impl FnOnce(&wire::Report) -> Result<()>,
+    read: impl FnMut(Duration) -> Result<Option<wire::Report>>,
+) -> Result<()> {
+    write(&wire::host_frame(payload))?;
+    let response = receive(FRAME_WAIT, read)?;
     Ok(wire::setter_result(payload, response)?)
 }
 
@@ -114,22 +116,20 @@ mod tests {
     fn a_frame_echo_after_an_event_or_during_a_later_frame_stops_streaming() {
         use byakko_protocol::nia87::host_lighting::Frame;
         let payload = Frame::Music([4; 32]).bluetooth();
-        let mut echo = wire::command(&payload);
+        let mut echo = wire::host_frame(&payload);
         echo[1] = 0x88;
         let mut event = [0; wire::REPORT_LEN];
         event[..5].copy_from_slice(&[6, 0x66, 4, 6, 0]);
         let mut reports = [event, echo].into_iter();
-        let response = receive(FRAME_WAIT, |wait| {
+        let mut next = |wait| {
             assert!(wait <= Duration::from_millis(30));
             Ok(reports.next())
-        })
-        .unwrap();
-        assert_eq!(wire::setter_result(&payload, response), Err(Error::Asleep));
+        };
+        let error = send_frame(&payload, |_| Ok(()), &mut next).unwrap_err();
+        assert_eq!(error.downcast_ref::<Error>(), Some(&Error::Asleep));
         let newer = Frame::Music([5; 32]).bluetooth();
-        assert_eq!(
-            wire::setter_result(&newer, response),
-            Err(Error::UnexpectedReply)
-        );
+        let error = send_frame(&newer, |_| Ok(()), |_| Ok(Some(echo))).unwrap_err();
+        assert_eq!(error.downcast_ref::<Error>(), Some(&Error::UnexpectedReply));
     }
 
     #[test]

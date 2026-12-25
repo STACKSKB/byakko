@@ -141,7 +141,11 @@ impl HostLightingSession {
         self.link.send(
             frame,
             |payload| match device {
-                Handle::Bluetooth(radio) => crate::nia87::bluetooth::send_frame(radio, payload),
+                Handle::Bluetooth(radio) => crate::nia87::bluetooth::send_frame(
+                    payload,
+                    |report| radio.write_report(report),
+                    |wait| radio.read_report(wait),
+                ),
                 Handle::Usb(_) => device.send_setter(&transport::host_report(*payload)),
             },
             std::thread::sleep,
@@ -363,23 +367,32 @@ mod submission_tests {
     }
 
     #[test]
-    fn bluetooth_frames_are_single_commands_without_receiver_controls() {
+    fn bluetooth_frames_are_single_stream_reports_without_receiver_controls() {
         let mut sent = Vec::new();
         for frame in [Frame::Screen([4, 5, 6]), Frame::Music([3; 32])] {
             HostLink::Bluetooth
                 .send(
                     frame,
                     |payload| {
-                        sent.push(*payload);
-                        Ok(())
+                        crate::nia87::bluetooth::send_frame(
+                            payload,
+                            |report| {
+                                sent.push(*report);
+                                Ok(())
+                            },
+                            |wait| {
+                                std::thread::sleep(wait);
+                                Ok(None)
+                            },
+                        )
                     },
                     |_| panic!("unexpected receiver delay"),
                 )
                 .unwrap();
         }
         assert_eq!(sent.len(), 2);
-        assert_eq!(&sent[0][..6], &[0x56, 0x0c, 0x0e, 4, 5, 6]);
-        assert_eq!(&sent[1][..4], &[0x56, 0x0c, 0x0d, 0x33]);
+        assert_eq!(&sent[0][..7], &[6, 0x56, 0x0c, 0x0e, 4, 5, 6]);
+        assert_eq!(&sent[1][..5], &[6, 0x56, 0x0c, 0x0d, 0x33]);
     }
 
     #[test]

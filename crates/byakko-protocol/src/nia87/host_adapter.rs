@@ -176,6 +176,42 @@ mod tests {
     }
 
     #[test]
+    fn neon_to_green_music_and_back_uses_configuration_reports_around_stream_frames() {
+        use crate::nia87::{bluetooth, host_lighting::Frame};
+        let mut raw = [0; 64];
+        raw[..5].copy_from_slice(&[0x87, 3, 4, 4, 7]);
+        let snapshot = lighting_adapter::from_bytes(&raw).unwrap();
+        let saved = baseline(&snapshot).unwrap();
+        let mode = lighting_adapter::capabilities()
+            .host_modes
+            .into_iter()
+            .find(|mode| mode.id == "music-follow-2")
+            .unwrap();
+        let setting = native_mode(&mode, Some(&mode.parameters.as_ref().unwrap().default)).unwrap();
+        let start = native::write_report(&setting).unwrap();
+        assert_eq!(
+            &bluetooth::command(&start)[..10],
+            &[6, 0x55, 7, 22, 4, 4, 4, 0, 255, 0]
+        );
+        assert!(!lighting_matches_report(&saved, &start, &saved));
+        let active = submitted_lighting(&saved, &start).unwrap();
+        assert!(lighting_matches_report(&active, &start, &saved));
+
+        let mut levels = [0; 32];
+        levels[..4].copy_from_slice(&[1, 6, 3, 4]);
+        let frame = bluetooth::host_frame(&Frame::Music(levels).bluetooth());
+        assert_eq!(&frame[..6], &[6, 0x56, 0x0c, 0x0d, 0x61, 0x43]);
+        let restore = native::write_report(&saved.recognized_setting().unwrap()).unwrap();
+        assert_eq!(restore, lighting_restore_report(&saved));
+        assert_eq!(
+            &bluetooth::command(&restore)[..7],
+            &[6, 0x55, 7, 3, 4, 4, 7]
+        );
+        assert!(!lighting_matches_report(&active, &restore, &active));
+        assert!(lighting_matches_report(&saved, &restore, &active));
+    }
+
+    #[test]
     fn advertised_music_modes_select_distinct_native_effects() {
         let modes = lighting_adapter::capabilities().host_modes;
         for (id, effect) in [("music-follow-2", 22), ("music-follow-3", 20)] {
