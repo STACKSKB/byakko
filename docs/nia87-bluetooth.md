@@ -60,8 +60,9 @@ to inspect its state.
 The native driver's Bluetooth frame builders use `56` in the same position
 where configuration commands use `55`. The Bluetooth HID writer adds report
 ID `06` once. Music packs two bands per byte, low nibble first, without a
-checksum. Screen uses a checksummed RGB header. The corrected frame layout,
-including the screen checksum position, still needs physical verification.
+checksum. Screen uses a checksummed RGB header. A hardware test confirmed
+the lighting fix on one Bluetooth-connected Nia87. Screen checksum placement,
+sustained streaming and the full set of modes still need independent checks.
 
 The playback indicator describes levels sampled from the computer. It cannot
 confirm that the keyboard displayed a frame. Each frame waits up to 30 ms
@@ -90,5 +91,5 @@ changes. The following checks used backups and independent verification.
 
 Onboard events were observed during shortcut use. Those Linux checks did
 not cover each individual shortcut, long-term persistence, macro playback
-or fault recovery. For hardware-tested streaming, use wired USB or the
-[2.4 GHz receiver](nia87-receiver.md). Bluetooth is native only.
+or fault recovery. Wired USB and the [2.4 GHz receiver](nia87-receiver.md)
+have separate streaming checks. Bluetooth is native only.

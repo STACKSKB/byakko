@@ -1,4 +1,4 @@
-# Byakko — v0.0.4 Alpha
+# Byakko — v0.0.5 Alpha
 
 Byakko configures the **Menel Nia87** over wired USB, its 2.4 GHz receiver or Bluetooth
 on Windows and Linux. Built with Rust and Iced, it uses the keyboard's stock
@@ -8,7 +8,7 @@ service is needed.
 **This is experimental alpha software.** Hardware validation is still in
 progress, and recovery from every failed write is not guaranteed. The current
 application is on [`master`](https://github.com/STACKSKB/byakko/tree/master).
-See the [v0.0.4 alpha release notes](docs/release-notes-v0.0.4.md) for package and launch instructions.
+See the [v0.0.5 alpha release notes](docs/release-notes-v0.0.5.md) for package and launch instructions.
 
 ## What it does
 
@@ -66,8 +66,9 @@ backups and local macro names use the [normal-user data directory](docs/local-st
 - [Native Bluetooth](docs/nia87-bluetooth.md) is experimental. Use USB or
   the 2.4 GHz receiver if Bluetooth configuration is unavailable.
   Screen Follow and Music Follow passed short Windows tests on the
-  [2.4 GHz receiver](docs/nia87-receiver.md). Bluetooth streaming has
-  not been tested on hardware.
+  [2.4 GHz receiver](docs/nia87-receiver.md). A hardware test confirmed
+  the Bluetooth lighting fix on one Nia87. Coverage of other modes and
+  platforms remains incomplete.
 - Fn system keys and Fn+Esc (factory reset) are protected from reassignment.
 - Diagnostic archives can be captured and exported in the UI; restoring a full
   archive is not a public feature. Historical recovery failures remain unresolved.
@@ -84,6 +85,8 @@ Current checks and their boundaries are recorded in the
 [rewrite acceptance notes](docs/rewrite-acceptance-20260927.md).
 When reporting a problem, include the source revision or package name, OS,
 keyboard connection, steps to reproduce, and the complete error message.
+For lighting problems, stop Follow and save a [session report](docs/local-storage.md#diagnostics)
+before closing Byakko.
 
 ## Development
 
