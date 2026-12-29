@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { prepareSampler } from "./sampler.mjs";
 
+export function hostFailureMessage({ message, recovery }) {
+  const reason = /[.!?]$/.test(message) ? message : `${message}.`;
+  switch (recovery) {
+    case "Verified": return `${reason} Onboard lighting restored.`;
+    case "NotAttempted": return message;
+    case "Failed": return `${reason} Restoration failed. Read Lighting before retrying.`;
+    default: return `${reason} Restoration unverified. Read Lighting before retrying.`;
+  }
+}
+
 // One active transaction, one replaceable frame and one replaceable parameter
 // update. Stop wins over both queues and retains the original Rust activity.
 export class HostController {
@@ -66,10 +76,11 @@ export class HostController {
       this.#stopping = true;
     }
     if (result.event) {
-      await this.#intent({type:"hostEvent",event:result.event});
+      const outcome = await this.#intent({type:"hostEvent",event:result.event});
       if (result.event.kind?.Finished) {
-        const finished = result.event.kind.Finished;
-        this.#problem = finished.problem ?? finished.restored?.Err?.message ?? this.#problem;
+        // Core also checks the restored baseline and retains both errors if
+        // the stream and the restoration failed.
+        if (outcome.kind === "hostFailed") this.#problem = hostFailureMessage(outcome.detail);
         this.#activity = null; this.#ticket = null;
       }
     }
@@ -125,7 +136,8 @@ export class HostController {
           operation = this.#codec.BrowserHostOperation.update(JSON.stringify(update), activity);
         } else if (this.#frame) {
           const frame = this.#frame; this.#frame = null;
-          operation = this.#codec.BrowserHostOperation.frame(JSON.stringify(frame), activity);
+          // Rust plans the receiver length and payload as one ordered job.
+          operation = this.#codec.BrowserHostOperation.frame(JSON.stringify(frame), activity, this.#executor.isReceiver);
         } else return;
         await this.#accept((await this.#executor.runHost(operation)).result);
       }

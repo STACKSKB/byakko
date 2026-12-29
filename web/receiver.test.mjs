@@ -5,81 +5,10 @@ import { readFile } from "node:fs/promises";
 import * as codec from "./pkg/byakko_web.js";
 import { DeviceExecutor } from "./executor.mjs";
 import { createRuntime } from "./runtime.mjs";
-import { TestDevice, TestStore } from "./test-device.mjs";
+import { ReceiverDevice, TestStore } from "./test-device.mjs";
 
 await codec.default({ module_or_path: await readFile(new URL("./pkg/byakko_web_bg.wasm", import.meta.url)) });
 const receiverLimits = JSON.parse(codec.receiver_limits());
-
-class ReceiverDevice extends TestDevice {
-  productId = 0x4011;
-  productName = "Simulated Nia87 receiver";
-  keyboard = new TestDevice();
-  selected = false;
-  pending = false;
-  online = true;
-  ready = true;
-  boardId = 0x095f;
-  statusFlag = null;
-  showReply = true;
-  replyReadyOnPoll = 1;
-  replyPolls = 0;
-  reply = null;
-  constructor() {
-    super();
-    this.keyboard.opened = true;
-  }
-  async sendFeatureReport(id, data) {
-    if (id !== 0 || data.length !== 64 || !this.opened) throw Error("Unexpected receiver report");
-    const report = Uint8Array.from(data);
-    this.calls.push({ kind: "send", report: [...report] });
-    switch (report[0]) {
-      case 0xf7: {
-        const status = new Uint8Array(64);
-        if (this.pending) this.replyPolls++;
-        status[0] = Number(this.pending && this.showReply && this.replyPolls >= this.replyReadyOnPoll);
-        status[3] = Number(!this.online);
-        status[5] = Number(this.ready);
-        status[7] = 0x7f; // Opaque retained bytes are not status flags.
-        if (this.statusFlag !== null) status[5] = this.statusFlag;
-        this.reply = status;
-        return;
-      }
-      case 0xf6:
-        assert.equal(report[1], 10);
-        this.selected = true;
-        return;
-      case 0xfc:
-        if (!this.pending) throw Error("No relayed reply to release");
-        this.reply = this.keyboardReply;
-        this.pending = false;
-        return;
-      default:
-        if (!this.selected) throw Error("Keyboard report sent without receiver target selection");
-        this.selected = false;
-        if (report[0] === 0x8f) {
-          this.keyboardReply = new Uint8Array(64);
-          this.keyboardReply.set([0x8f, this.boardId & 0xff, this.boardId >> 8]);
-          this.pending = true;
-          this.replyPolls = 0;
-        } else {
-          await this.keyboard.sendFeatureReport(0, report);
-          if (report[0] >= 0x80) {
-            const view = await this.keyboard.receiveFeatureReport(0);
-            this.keyboardReply = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice();
-            this.pending = true;
-            this.replyPolls = 0;
-          }
-        }
-    }
-  }
-  async receiveFeatureReport(id) {
-    if (id !== 0 || !this.opened || !this.reply) throw Error("Unexpected receiver GET");
-    this.calls.push({ kind: "receive" });
-    const result = this.reply;
-    this.reply = null;
-    return new DataView(result.buffer.slice(0));
-  }
-}
 
 function harness() {
   const device = new ReceiverDevice();
@@ -178,7 +107,7 @@ test("wrong board identity fails closed before feature loading", async () => {
   const h = harness();
   try {
     h.device.boardId = 0x0960;
-    await assert.rejects(h.executor.verifyReceiver(), /unsupported keyboard/);
+    await assert.rejects(h.executor.verifyReceiver(), /Unsupported keyboard board ID: 0960/);
     assert.deepEqual(sends(h.device), [0xf7, 0xf6, 0x8f, 0xf7, 0xfc]);
   } finally { await h.close(); }
 });
@@ -258,7 +187,7 @@ test("disconnect after receiver selection does not report an unsubmitted setter"
 test("failed receiver identity leaves the browser disconnected with a useful status", async () => {
   for (const [change, diagnostic] of [
     [device => { device.online = false; }, /Press a key/],
-    [device => { device.boardId = 0x0960; }, /unsupported keyboard/],
+    [device => { device.boardId = 0x0960; }, /Unsupported keyboard board ID: 0960/],
   ]) {
     const device = new ReceiverDevice(), hid = new EventTarget();
     change(device);
@@ -271,6 +200,7 @@ test("failed receiver identity leaves the browser disconnected with a useful sta
     try {
       await runtime.connect();
       assert.equal(runtime.connection.device, null);
+      assert.equal(runtime.hostModesAvailable, false);
       assert.equal(runtime.notice.error, true);
       assert.match(runtime.notice.message, diagnostic);
       assert.equal(sends(device).filter(opcode => opcode === 0x80).length, 0);
@@ -278,27 +208,120 @@ test("failed receiver identity leaves the browser disconnected with a useful sta
   }
 });
 
-test("receiver host work is rejected before capture preparation or USB frames", async () => {
-  const device = new ReceiverDevice(), storage = new TestStore(), hid = new EventTarget();
+async function receiverHost(modeId) {
+  const device = new ReceiverDevice(), storage = new TestStore(device.calls), hid = new EventTarget();
   hid.requestDevice = async () => [device];
-  let prepared = 0;
+  let frame;
+  const before = device.keyboard.lighting.slice();
   const runtime = createRuntime({ codec, hid, storage, now: () => 0,
-    wait: async () => {}, prepareHost: async () => { prepared++; throw Error("capture started"); },
+    wait: async ms => device.calls.push({ kind: "wait", ms }),
+    prepareHost: async () => ({
+      label: "Simulated capture", start(receive) { frame = receive; }, async stop() {},
+    }),
     win: globalThis, changed: () => {}, isEditing: () => false,
     connected: () => {}, disconnected: () => {},
   });
+  await runtime.connect();
+  assert.equal(runtime.hostModesAvailable, true);
+  assert.match(runtime.connection.notificationStatus, /unverified/);
+  await runtime.intent({ type: "cancelCatalog" });
+  await runtime.intent({ type: "read", feature: "settings" });
+  const mode = runtime.view.lighting.capabilities.host_modes.find(mode => mode.id === modeId);
+  device.calls.length = 0;
+  await runtime.startHost(mode, mode.parameters?.default ?? null);
+  assert.equal(runtime.host.phase, "Active", runtime.host.problem);
+  assert.equal(device.calls[0].kind, "backup");
+  assert.deepEqual(sends(device), [0xf7, 0xf6, 7, 0xf7, 0xf6, 0x87, 0xf7, 0xfc]);
+  device.calls.length = 0;
+  return { device, runtime, frame, before, mode };
+}
+
+test("receiver Follow relays length and payload in order, then verifies original lighting", async () => {
+  for (const id of ["screen-average", "music-follow-2", "music-follow-3"]) {
+    const { device, runtime, frame, before, mode } = await receiverHost(id);
+    try {
+      const music = id !== "screen-average";
+      if (music) {
+        await runtime.updateHost({ ...mode.parameters.default, brightness: 2 });
+        assert.deepEqual(sends(device), [0xf7, 0xf6, 7]);
+        assert.equal(device.keyboard.lighting[3], 2);
+        device.calls.length = 0;
+      }
+      const bands = Array.from({ length: 32 }, (_, index) => index % 16);
+      frame(music ? { Bands: bands } : { Rgb: [1, 2, 3] });
+      await runtime.stopHost();
+      assert.equal(runtime.host.problem, null);
+      assert.equal(runtime.view.host.phase, "Idle");
+      assert.deepEqual(device.keyboard.lighting, before);
+      const timeline = device.calls.map(call => call.report?.[0] ?? call.ms ?? call.kind);
+      assert.deepEqual(timeline.slice(0, 11), [
+        0xf7, 10, "receive", 0xf6, 0xfe, 10,
+        0xf7, 10, "receive", 0xf6, music ? 0x0d : 0x0e,
+      ]);
+      assert.deepEqual(device.calls[4].report, [0xfe, music ? 16 : 8, ...Array(62).fill(0)]);
+      const pairs = [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe];
+      assert.deepEqual(device.calls[10].report, music
+        ? [0x0d, ...pairs, ...pairs, ...bands.slice(16), ...Array(31).fill(0)]
+        : [0x0e, 1, 2, 3, 0, 0, 0, 0xeb, ...Array(56).fill(0)]);
+      assert.equal(device.calls[11].kind, "backup");
+      assert.deepEqual(sends(device).slice(6), [0xf7, 0xf6, 7, 0xf7, 0xf6, 0x87, 0xf7, 0xfc]);
+    } finally { await runtime.destroy(); }
+  }
+});
+
+test("receiver Follow stops on a failed length or payload without resending and restores", async () => {
+  for (const opcode of [0xfe, 0x0e]) {
+    const { device, runtime, frame, before } = await receiverHost("screen-average");
+    device.keyboard.beforeSend = async report => {
+      if (report[0] === opcode) throw Error("Injected receiver frame failure");
+    };
+    try {
+      frame({ Rgb: [1, 2, 3] });
+      // Simulated waits only queue microtasks. The failed frame must stop
+      // and restore the keyboard without a manual stop request.
+      await new Promise(resolve => setImmediate(resolve));
+      assert.match(runtime.host.problem, /Injected receiver frame failure/);
+      assert.match(runtime.notice.message, /Onboard lighting restored/);
+      assert.equal(runtime.view.host.phase, "Idle");
+      assert.deepEqual(device.keyboard.lighting, before);
+      assert.deepEqual(sends(device).filter(byte => byte === 0xfe || byte === 0x0e),
+        opcode === 0xfe ? [0xfe] : [0xfe, 0x0e]);
+      assert.equal(sends(device).filter(byte => byte === 0x87).length, 1);
+    } finally { await runtime.destroy(); }
+  }
+});
+
+test("receiver disappearance between length and payload keeps restoration unverified", async () => {
+  const { device, runtime, frame } = await receiverHost("screen-average");
+  device.keyboard.beforeSend = async report => {
+    if (report[0] === 0xfe) device.online = false;
+  };
   try {
-    await runtime.connect();
-    assert.equal(runtime.hostModesAvailable, false);
-    assert.match(runtime.connection.notificationStatus, /unverified/);
-    const mode = runtime.view.lighting.capabilities.host_modes[0];
-    await assert.rejects(runtime.startHost(mode, null), /not verified/);
-    assert.equal((await runtime.intent({ type: "hostStart", mode: mode.id, setting: null })).ok, false);
-    assert.equal(prepared, 0);
-    const freed = { value: false };
-    const executor = new DeviceExecutor(device, codec.BrowserOperation, storage, async () => {}, codec);
-    await assert.rejects(executor.runHost({ free() { freed.value = true; } }), /not verified/);
-    assert.equal(freed.value, true);
-    await executor.close();
+    frame({ Rgb: [1, 2, 3] });
+    await runtime.stopHost();
+    assert.deepEqual(sends(device), [0xf7, 0xf6, 0xfe, 0xf7, 0xf7]);
+    assert.equal(runtime.view.host.phase, "Idle");
+    assert.equal(runtime.view.lighting.editor.status.Unverified.problem.Apply.recovery, "Unverified");
+    assert.equal(runtime.notice.error, true);
+    assert.match(runtime.notice.message, /Restoration unverified. Read Lighting/);
+  } finally { await runtime.destroy(); }
+});
+
+test("receiver stream failure and mismatched restore readback both reach the host form", async () => {
+  const { device, runtime, frame } = await receiverHost("music-follow-2");
+  device.keyboard.beforeSend = report => {
+    if (report[0] === 0x0d) throw Error("Injected music frame failure");
+  };
+  device.keyboard.beforeReceive = request => {
+    if (request[0] === 0x87) device.keyboard.lighting[3] = 1;
+  };
+  try {
+    frame({ Bands: Array(32).fill(4) });
+    await runtime.stopHost();
+    assert.equal(runtime.view.lighting.editor.status.Unverified.problem.Apply.recovery, "Failed");
+    assert.match(runtime.host.problem, /Injected music frame failure/);
+    assert.match(runtime.host.problem, /readback mismatch/);
+    assert.match(runtime.notice.message, /Restoration failed. Read Lighting/);
+    assert.equal(sends(device).filter(opcode => opcode === 0x07).length, 1);
   } finally { await runtime.destroy(); }
 });

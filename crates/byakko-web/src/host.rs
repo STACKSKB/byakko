@@ -38,7 +38,6 @@ enum Plan {
     },
     Stop {
         activity: BrowserHostActivity,
-        target: [u8; 64],
         problem: Option<String>,
     },
     Update {
@@ -130,14 +129,10 @@ impl BrowserHostOperation {
         if ticket != activity.ticket {
             return Err(js("Host ticket differs from active activity"));
         }
-        let setting = activity
-            .saved
-            .recognized_setting()
-            .ok_or_else(|| js("Unrecognized saved lighting"))?;
-        let target = native::write_report(&setting).map_err(|e| js(&e))?;
-        if host_adapter::lighting_matches_report(&activity.active, &target, &activity.active) {
-            return Ok(Self::finished_restored(activity, problem));
-        }
+        // A preset or unused option can have more than one encoding. Preserve
+        // the original bytes, even when the cached mode appears unchanged.
+        let saved = host_adapter::baseline(&activity.expected).map_err(|e| js(&e.message))?;
+        let target = host_adapter::lighting_restore_report(&saved);
         let backup = json!({
             "format_version": 1,
             "feature": "host-lighting-restore",
@@ -153,11 +148,7 @@ impl BrowserHostOperation {
         });
         pending.push_back(Step::Exchange(native::read_request()));
         Ok(Self {
-            plan: Plan::Stop {
-                activity,
-                target,
-                problem,
-            },
+            plan: Plan::Stop { activity, problem },
             step: Step::Backup(backup),
             pending,
         })
@@ -188,18 +179,22 @@ impl BrowserHostOperation {
         })
     }
 
-    pub fn frame(frame_json: &str, activity_json: &str) -> Result<BrowserHostOperation, JsValue> {
+    pub fn frame(
+        frame_json: &str,
+        activity_json: &str,
+        receiver: bool,
+    ) -> Result<BrowserHostOperation, JsValue> {
         let frame: HostFrame = parse(frame_json)?;
         let activity: BrowserHostActivity = parse(activity_json)?;
         frame
             .validate_for(activity.mode.source)
             .map_err(|e| js(&e))?;
-        let report = match frame {
+        let frame = match frame {
             HostFrame::Rgb(rgb) if activity.active.effect_id() == 21 => {
-                host_lighting::screen_report(rgb)
+                host_lighting::Frame::Screen(rgb)
             }
             HostFrame::Bands(bands) if matches!(activity.active.effect_id(), 20 | 22) => {
-                host_lighting::music_report(
+                host_lighting::Frame::Music(
                     bands
                         .try_into()
                         .map_err(|_| js("Nia87 requires 32 audio bands"))?,
@@ -207,13 +202,27 @@ impl BrowserHostOperation {
             }
             _ => return Err(js("Host frame differs from active mode")),
         };
+        let mut pending = std::collections::VecDeque::new();
+        let step = if receiver {
+            let (length, payload) = frame.receiver();
+            pending.push_back(Step::Write {
+                report: payload,
+                after_ms: 0,
+            });
+            Step::Write {
+                report: length,
+                after_ms: 10,
+            }
+        } else {
+            Step::Write {
+                report: frame.wired(),
+                after_ms: 0,
+            }
+        };
         Ok(Self {
             plan: Plan::Frame(activity),
-            step: Step::Write {
-                report,
-                after_ms: 0,
-            },
-            pending: Default::default(),
+            step,
+            pending,
         })
     }
 
@@ -288,11 +297,6 @@ impl BrowserHostOperation {
             json!({"event":HostEvent{ticket,kind:HostEventKind::Finished{restored:Err(failure),problem:None}},"activity":null}),
         )
     }
-    fn finished_restored(activity: BrowserHostActivity, problem: Option<String>) -> Self {
-        Self::complete(
-            json!({"event":HostEvent{ticket:activity.ticket,kind:HostEventKind::Finished{restored:Ok(activity.expected),problem}},"activity":null}),
-        )
-    }
     fn effect_done(&mut self, current: Step) {
         match &mut self.plan {
             Plan::Start { stage, target, .. } => match current {
@@ -328,6 +332,10 @@ impl BrowserHostOperation {
                 }
             }
             Plan::Frame(activity) => {
+                if let Some(payload) = self.pending.pop_front() {
+                    self.step = payload;
+                    return;
+                }
                 self.step = Step::Complete(json!({"activity":activity,"error":null}));
                 self.plan = Plan::Terminal;
             }
@@ -379,9 +387,8 @@ impl BrowserHostOperation {
                     Recovery::Unverified
                 };
                 let message = format!(
-                    "Host lighting start failed: {}; restoration {}",
-                    cause.as_deref().unwrap_or("unknown error"),
-                    if verified { "verified" } else { "not verified" }
+                    "Host lighting start failed: {}",
+                    cause.as_deref().unwrap_or("unknown error")
                 );
                 let ticket = activity.ticket;
                 self.step = Step::Complete(
@@ -389,32 +396,20 @@ impl BrowserHostOperation {
                 );
                 self.plan = Plan::Terminal;
             }
-            Plan::Stop {
-                activity,
-                target,
-                problem,
-            } => {
-                let verified = result.as_ref().is_ok_and(|raw| {
-                    host_adapter::lighting_matches_report(raw, target, &activity.active)
-                });
-                let result = if verified {
-                    let snapshot = lighting_adapter::from_native(&result.unwrap());
-                    if LightingRules::same_baseline(&snapshot, &activity.expected) {
-                        Ok(snapshot)
-                    } else {
-                        Err(failure(
-                            "Host lighting readback differs from saved baseline".into(),
-                            Recovery::Unverified,
-                        ))
-                    }
-                } else {
-                    Err(failure(
-                        result.err().unwrap_or_else(|| {
-                            "Host lighting restoration readback mismatch".into()
-                        }),
-                        Recovery::Unverified,
-                    ))
-                };
+            Plan::Stop { activity, problem } => {
+                let result = result
+                    .map_err(|reason| failure(reason, Recovery::Unverified))
+                    .and_then(|raw| {
+                        let snapshot = lighting_adapter::from_native(&raw);
+                        if LightingRules::same_baseline(&snapshot, &activity.expected) {
+                            Ok(snapshot)
+                        } else {
+                            Err(failure(
+                                "Host lighting restoration readback mismatch".into(),
+                                Recovery::Failed,
+                            ))
+                        }
+                    });
                 self.step = Step::Complete(
                     json!({"event":HostEvent{ticket:activity.ticket,kind:HostEventKind::Finished{restored:result,problem:problem.clone()}},"activity":null}),
                 );
@@ -645,8 +640,82 @@ mod tests {
         assert_eq!(complete["kind"], "complete");
         assert_eq!(
             complete["result"]["event"]["kind"]["Finished"]["restored"]["Err"]["recovery"],
-            "Unverified"
+            "Failed"
         );
+    }
+
+    #[test]
+    fn stop_verifies_original_bytes_even_if_cache_matches() {
+        let mut activity = started("screen-average");
+        let mut raw = original().raw().to_vec();
+        raw[1] = 3;
+        raw[4] = 0;
+        activity.saved = native::Lighting::decode(&raw).unwrap();
+        activity.expected = lighting_adapter::from_native(&activity.saved);
+        activity.active = activity.saved.clone();
+        let mut op = BrowserHostOperation::stop(
+            &serde_json::to_string(&activity.ticket).unwrap(),
+            &serde_json::to_string(&activity).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(op.step_value()["kind"], "backup");
+        let write = acknowledged(&mut op);
+        assert_eq!(
+            write["report"],
+            json!(host_adapter::lighting_restore_report(&activity.saved).as_slice())
+        );
+        assert_eq!(acknowledged(&mut op)["kind"], "exchange");
+        let done = next(&mut op, json!({"Ok":raw}));
+        assert_eq!(
+            done["result"]["event"]["kind"]["Finished"]["restored"]["Ok"]["revision"],
+            json!(raw)
+        );
+    }
+
+    #[test]
+    fn receiver_frames_wait_for_length_acceptance_and_fail_closed() {
+        for (mode, frame, bytes) in [
+            (
+                "screen-average",
+                HostFrame::Rgb([1, 2, 3]),
+                host_lighting::Frame::Screen([1, 2, 3]),
+            ),
+            (
+                "music-follow-2",
+                HostFrame::Bands(vec![3; 32]),
+                host_lighting::Frame::Music([3; 32]),
+            ),
+            (
+                "music-follow-3",
+                HostFrame::Bands(vec![3; 32]),
+                host_lighting::Frame::Music([3; 32]),
+            ),
+        ] {
+            let activity = serde_json::to_string(&started(mode)).unwrap();
+            let start = || {
+                BrowserHostOperation::frame(
+                    &serde_json::to_string(&frame).unwrap(),
+                    &activity,
+                    true,
+                )
+                .unwrap()
+            };
+            let mut op = start();
+            let (length, payload) = bytes.receiver();
+            assert_eq!(op.step_value()["report"], json!(length.as_slice()));
+            assert_eq!(op.step_value()["after_ms"], 10);
+            let send = acknowledged(&mut op);
+            assert_eq!(send["report"], json!(payload.as_slice()));
+            assert_eq!(send["after_ms"], 0);
+            assert_eq!(acknowledged(&mut op)["kind"], "complete");
+            let failed = next(
+                &mut start(),
+                json!({"Err":{"message":"relay rejected","setterAttempted":true}}),
+            );
+            assert_eq!(failed["kind"], "complete");
+            assert_eq!(failed["result"]["error"], "relay rejected");
+        }
     }
 
     #[test]
@@ -680,6 +749,7 @@ mod tests {
         let mut operation = BrowserHostOperation::frame(
             &serde_json::to_string(&frame).unwrap(),
             &serde_json::to_string(&updated).unwrap(),
+            false,
         )
         .unwrap();
         let actual: Vec<u8> =

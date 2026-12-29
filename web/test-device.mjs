@@ -98,6 +98,80 @@ export class TestDevice extends EventTarget {
   }
 }
 
+export class ReceiverDevice extends TestDevice {
+  productId = 0x4011;
+  productName = "Simulated Nia87 receiver";
+  keyboard = new TestDevice();
+  selected = false;
+  pending = false;
+  online = true;
+  ready = true;
+  boardId = 0x095f;
+  statusFlag = null;
+  showReply = true;
+  replyReadyOnPoll = 1;
+  replyPolls = 0;
+  reply = null;
+  constructor() {
+    super();
+    this.keyboard.opened = true;
+  }
+  async sendFeatureReport(id, data) {
+    if (id !== 0 || data.length !== 64 || !this.opened) throw Error("Unexpected receiver report");
+    const report = Uint8Array.from(data);
+    this.calls.push({ kind: "send", report: [...report] });
+    switch (report[0]) {
+      case 0xf7: {
+        const status = new Uint8Array(64);
+        if (this.pending) this.replyPolls++;
+        status[0] = Number(this.pending && this.showReply && this.replyPolls >= this.replyReadyOnPoll);
+        status[3] = Number(!this.online);
+        status[5] = Number(this.ready);
+        status[7] = 0x7f; // Opaque retained bytes are not status flags.
+        if (this.statusFlag !== null) status[5] = this.statusFlag;
+        this.reply = status;
+        return;
+      }
+      case 0xf6:
+        if (report[1] !== 10) throw Error("Unexpected receiver target");
+        this.selected = true;
+        return;
+      case 0xfc:
+        if (!this.pending) throw Error("No relayed reply to release");
+        this.reply = this.keyboardReply;
+        this.pending = false;
+        return;
+      default:
+        if (!this.selected) throw Error("Keyboard report sent without receiver target selection");
+        this.selected = false;
+        if (report[0] === 0xfe) {
+          // The next-frame length is a setter despite its high opcode.
+          await this.keyboard.beforeSend?.(report);
+        } else if (report[0] === 0x8f) {
+          this.keyboardReply = new Uint8Array(64);
+          this.keyboardReply.set([0x8f, this.boardId & 0xff, this.boardId >> 8]);
+          this.pending = true;
+          this.replyPolls = 0;
+        } else {
+          await this.keyboard.sendFeatureReport(0, report);
+          if (report[0] >= 0x80) {
+            const view = await this.keyboard.receiveFeatureReport(0);
+            this.keyboardReply = new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice();
+            this.pending = true;
+            this.replyPolls = 0;
+          }
+        }
+    }
+  }
+  async receiveFeatureReport(id) {
+    if (id !== 0 || !this.opened || !this.reply) throw Error("Unexpected receiver GET");
+    this.calls.push({ kind: "receive" });
+    const result = this.reply;
+    this.reply = null;
+    return new DataView(result.buffer.slice(0));
+  }
+}
+
 export class TestStore {
   records = [];
   constructor(log = []) { this.log = log; }

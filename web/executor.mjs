@@ -38,6 +38,7 @@ export class DeviceExecutor {
   }
 
   get device() { return this.#device; }
+  get isReceiver() { return Boolean(this.#receiver); }
 
   #check() {
     if (!this.#active) throw new HidError("disconnected", "The selected keyboard disconnected.");
@@ -64,10 +65,6 @@ export class DeviceExecutor {
   // Host transactions share this exact selected-device queue and effect shell.
   // The host controller bounds pending frames before enqueueing an operation.
   runHost(operation) {
-    if (this.#receiver) {
-      operation.free?.();
-      return Promise.reject(new HidError("receiver-host", "Host lighting over the 2.4 GHz receiver is not verified."));
-    }
     return this.#enqueue(operation, false, true);
   }
 

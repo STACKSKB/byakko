@@ -1,8 +1,7 @@
 //! Nia87 host-frame activity behind the portable device contract.
 use crate::{HostActivity, HostFrame, nia87::device};
 use byakko_core::{
-    contract::{ApplyFailure, Recovery},
-    editor::{Feature, lighting::LightingRules},
+    contract::ApplyFailure,
     model::lighting::{self, HostMode, HostSource, Setting, Snapshot},
 };
 use byakko_protocol::nia87::{host_adapter, lighting_adapter};
@@ -12,8 +11,6 @@ struct NiaHostActivity {
     session: device::HostLightingSession,
     mode: HostMode,
     source: HostSource,
-    expected: Snapshot,
-    backup_dir: std::path::PathBuf,
 }
 
 pub(super) fn start(
@@ -30,8 +27,6 @@ pub(super) fn start(
         session,
         source: mode.source,
         mode,
-        expected: expected.clone(),
-        backup_dir: backup_dir.to_owned(),
     }))
 }
 
@@ -62,30 +57,7 @@ impl HostActivity for NiaHostActivity {
             .map_err(|error| error.to_string())
     }
     fn finish(self: Box<Self>) -> Result<lighting::Snapshot, ApplyFailure> {
-        let Self {
-            session,
-            source: _,
-            mode: _,
-            expected,
-            backup_dir,
-        } = *self;
-        let restored = session.finish().map_err(|error| ApplyFailure {
-            message: format!(
-                "Host lighting restoration was not verified: {error}. Backups: {}",
-                backup_dir.display()
-            ),
-            recovery: Recovery::Unverified,
-        })?;
-        let snapshot = lighting_adapter::from_native(&restored);
-        if !LightingRules::same_baseline(&snapshot, &expected) {
-            return Err(ApplyFailure {
-                message: format!(
-                    "Host lighting readback differs from the saved baseline. Backups: {}",
-                    backup_dir.display()
-                ),
-                recovery: Recovery::Unverified,
-            });
-        }
-        Ok(snapshot)
+        let restored = self.session.finish()?;
+        Ok(lighting_adapter::from_native(&restored))
     }
 }

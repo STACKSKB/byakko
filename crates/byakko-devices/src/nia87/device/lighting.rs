@@ -1,6 +1,6 @@
 use super::apply_error::{ApplyResult, lighting_apply_error, not_attempted};
 use super::transaction::{
-    VerifiedStep, apply_roundtrip, no_logical_setter_sent, pacing, save_json_backup,
+    DurableBackup, VerifiedStep, apply_roundtrip, no_logical_setter_sent, pacing, save_json_backup,
 };
 use super::*;
 use byakko_core::contract::{ApplyFailure, Recovery};
@@ -9,6 +9,7 @@ use byakko_protocol::nia87::host_adapter::{
     lighting_matches_report, lighting_restore_report, submitted_lighting,
 };
 use byakko_protocol::nia87::host_lighting::Frame;
+use byakko_protocol::nia87::lighting::Lighting;
 use std::time::Duration;
 
 /// Read one raw-preserving global-lighting response.
@@ -73,8 +74,7 @@ impl CompletionPolicy {
         expected: &byakko_protocol::nia87::lighting::Lighting,
         target: &[u8; 64],
     ) -> bool {
-        // A host session's active value may only reflect a submitted parameter
-        // change. Even a matching cached value cannot verify restoration.
+        // A cached value cannot verify host startup.
         matches!(self, Self::TransportAccepted)
             && lighting_matches_report(expected, target, expected)
     }
@@ -152,27 +152,21 @@ impl HostLightingSession {
         )
     }
 
-    fn restore(&mut self) -> ApplyResult<byakko_protocol::nia87::lighting::Lighting> {
-        let setting = self
-            .saved
-            .recognized_setting()
-            .ok_or_else(|| not_attempted("Unrecognized saved lighting"))?;
-        let restored = apply_lighting_on_device(
-            self.session.device(),
+    fn restore(&self) -> ApplyResult<Lighting> {
+        let device = self.session.device();
+        restore_host_lighting(
             &self.active,
-            &setting,
+            &self.saved,
             &self.backups,
-            CompletionPolicy::VerifiedReadback,
-        )?;
-        self.finished = true;
-        Ok(restored)
+            |report| write_lighting_report(device, report),
+            || read_lighting_on_device(device),
+        )
     }
 
     pub fn finish(mut self) -> ApplyResult<byakko_protocol::nia87::lighting::Lighting> {
-        let result = self.restore();
-        // Do not silently repeat a failed write during Drop; report it to the UI.
+        // Drop must not repeat a failed or interrupted restoration.
         self.finished = true;
-        result
+        self.restore()
     }
 }
 
@@ -182,6 +176,45 @@ impl Drop for HostLightingSession {
             let _ = self.restore();
         }
     }
+}
+
+/// Stop is itself recovery. Rolling it back would re-enable a host effect
+/// after its frame source has stopped. Restore the saved setting bytes once,
+/// including onboard palette indices and fields hidden by the effect editor.
+fn restore_host_lighting(
+    active: &Lighting,
+    saved: &Lighting,
+    backup_dir: &std::path::Path,
+    write: impl FnOnce(&[u8; 64]) -> Result<()>,
+    read: impl FnOnce() -> Result<Lighting>,
+) -> ApplyResult<Lighting> {
+    let target = lighting_restore_report(saved);
+    let backup = backup_lighting(backup_dir, active, &target).map_err(|error| ApplyFailure {
+        message: format!(
+            "Could not back up active lighting before restoration in {}. {error}",
+            backup_dir.display()
+        ),
+        recovery: Recovery::Unverified,
+    })?;
+    let actual = write(&target)
+        .and_then(|()| read())
+        .map_err(|error| ApplyFailure {
+            message: format!(
+                "Host lighting restoration was not verified. {error}. Backup: {}",
+                backup.path().display()
+            ),
+            recovery: Recovery::Unverified,
+        })?;
+    if &actual != saved {
+        return Err(ApplyFailure {
+            message: format!(
+                "Host lighting readback differs from the saved baseline. Backup: {}",
+                backup.path().display()
+            ),
+            recovery: Recovery::Failed,
+        });
+    }
+    Ok(actual)
 }
 
 pub(super) fn read_lighting_on_device(
@@ -236,6 +269,24 @@ pub(super) fn apply_lighting_with(
     )
 }
 
+fn backup_lighting(
+    backup_dir: &std::path::Path,
+    expected: &Lighting,
+    target: &[u8; 64],
+) -> Result<DurableBackup> {
+    save_json_backup(
+        backup_dir,
+        "lighting-before",
+        &serde_json::json!({
+            "format_version": 1,
+            "firmware": FirmwareProfile::SUPPORTED.firmware,
+            "profile": FirmwareProfile::SUPPORTED.profile,
+            "before": expected,
+            "target_report": target.as_slice(),
+        }),
+    )
+}
+
 fn apply_lighting_on_device(
     device: &Handle,
     expected: &byakko_protocol::nia87::lighting::Lighting,
@@ -255,18 +306,7 @@ fn apply_lighting_on_device(
         return Ok(expected.clone());
     }
 
-    let backup = save_json_backup(
-        backup_dir,
-        "lighting-before",
-        &serde_json::json!({
-            "format_version": 1,
-            "firmware": FirmwareProfile::SUPPORTED.firmware,
-            "profile": FirmwareProfile::SUPPORTED.profile,
-            "before": expected,
-            "target_report": target.as_slice(),
-        }),
-    )
-    .map_err(not_attempted)?;
+    let backup = backup_lighting(backup_dir, expected, &target).map_err(not_attempted)?;
 
     if matches!(policy, CompletionPolicy::TransportAccepted) {
         // The captured official UI updates its cache after the setter without
@@ -322,6 +362,113 @@ fn submit_lighting_report(
 #[cfg(test)]
 mod submission_tests {
     use super::*;
+
+    fn response(fields: [u8; 7]) -> Lighting {
+        let mut raw = [0; 64];
+        raw[0] = 0x87;
+        raw[1..8].copy_from_slice(&fields);
+        raw[63] = 0xab;
+        Lighting::decode(&raw).unwrap()
+    }
+
+    fn backup_directory() -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("byakko-host-{}-{stamp}", std::process::id()))
+    }
+
+    #[test]
+    fn stopping_preserves_onboard_fields_and_backs_up_active_mode_before_sending() {
+        let active = response([22, 4, 3, 4, 0, 255, 0]);
+        for saved in [
+            response([3, 2, 4, 0, 255, 255, 255]),   // Onboard Neon
+            response([1, 4, 3, 5, 0, 0, 0]),         // Onboard palette index
+            response([13, 4, 2, 0x20, 0, 200, 200]), // Picture layer 3
+            response([1, 4, 4, 7, 250, 255, 250]),   // Official white
+        ] {
+            assert!(saved.recognized_setting().is_some());
+            let dir = backup_directory();
+            let restored = restore_host_lighting(
+                &active,
+                &saved,
+                &dir,
+                |sent| {
+                    assert_eq!(sent[0], 7);
+                    assert_eq!(&sent[1..8], &saved.raw()[1..8]);
+                    assert_eq!(sent[..9].iter().copied().fold(0u8, u8::wrapping_add), 0xff);
+                    assert_eq!(&sent[9..], &[0; 55]);
+                    let file = std::fs::read_dir(&dir)?.next().unwrap()?.path();
+                    let backup: serde_json::Value = serde_json::from_slice(&std::fs::read(file)?)?;
+                    assert_eq!(backup["before"], serde_json::json!(active));
+                    assert_eq!(backup["target_report"], serde_json::json!(sent.as_slice()));
+                    Ok(())
+                },
+                || Ok(saved.clone()),
+            )
+            .unwrap();
+            assert_eq!(restored, saved);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn stopping_never_resubmits_host_mode_after_failed_restoration() {
+        let active = response([21, 4, 4, 7, 0, 0, 0]);
+        let saved = response([3, 2, 4, 0, 255, 255, 255]);
+        for (fault, expected) in [
+            ("backup", Recovery::Unverified),
+            ("write", Recovery::Unverified),
+            ("read", Recovery::Unverified),
+            ("active", Recovery::Failed),
+            ("reserved", Recovery::Failed),
+        ] {
+            let dir = backup_directory();
+            if fault == "backup" {
+                std::fs::write(&dir, b"not a directory").unwrap();
+            }
+            let mut writes = Vec::new();
+            let mut reads = 0;
+            let error = restore_host_lighting(
+                &active,
+                &saved,
+                &dir,
+                |sent| {
+                    writes.push(sent[1]);
+                    if fault == "write" {
+                        Err("disconnected".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    reads += 1;
+                    match fault {
+                        "read" => Err("timeout".into()),
+                        "active" => Ok(active.clone()),
+                        "reserved" => {
+                            let mut raw = saved.raw().to_owned();
+                            raw[63] ^= 1;
+                            Ok(Lighting::decode(&raw)?)
+                        }
+                        _ => panic!("read after failed backup or write"),
+                    }
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.recovery, expected);
+            assert!(error.message.contains(&*dir.to_string_lossy()));
+            assert_eq!(reads, usize::from(!matches!(fault, "backup" | "write")));
+            if fault == "backup" {
+                assert!(writes.is_empty());
+                std::fs::remove_file(dir).unwrap();
+            } else {
+                assert_eq!(writes, [3]);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn matching_cached_parameters_cannot_complete_a_verified_host_operation() {

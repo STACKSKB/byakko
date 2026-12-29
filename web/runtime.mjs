@@ -2,7 +2,7 @@
 import { selectionFilters, selectDevice } from "./transport.mjs";
 import { DeviceExecutor } from "./executor.mjs";
 import { notificationDevice, NotificationListener } from "./notifications.mjs";
-import { HostController } from "./host.mjs";
+import { HostController, hostFailureMessage } from "./host.mjs";
 import { editable, text } from "./widgets.mjs";
 import { assignmentFailureMessage, assignmentSuccessMessage, deviceProblemMessage, workflowProblemMessage } from "./outcome-message.mjs";
 
@@ -30,7 +30,7 @@ export function createRuntime({ codec, hid, storage, now, wait, prepareHost, win
     if (!response.ok) { notice = response.error; noticeError = true; }
     else if (response.outcome?.kind === "hostFailed") {
       noticeError = true;
-      notice = "Host lighting restoration failed. Read Lighting before retrying.";
+      notice = hostFailureMessage(response.outcome.detail);
     }
     else if (response.outcome?.kind === "archiveCaptureFailed") {
       noticeError = true;
@@ -113,13 +113,6 @@ export function createRuntime({ codec, hid, storage, now, wait, prepareHost, win
   }
 
   async function intent(input, background = false) {
-    if (device?.productId === 0x4011 && ["hostStart", "hostUpdate"].includes(input.type)) {
-      noticeError = true;
-      noticeKind = null;
-      notice = "Host lighting over the 2.4 GHz receiver is not verified.";
-      changed(background);
-      return { ok: false, error: notice, view };
-    }
     const result = handle(JSON.parse(session.dispatch(JSON.stringify(input))), background);
     if (result.ok && input.type === "stagePicture") {
       // An explicit look Apply supersedes the previously scheduled single-key paint.
@@ -346,11 +339,9 @@ export function createRuntime({ codec, hid, storage, now, wait, prepareHost, win
     get host() { return hostController?.state ?? { phase: "Idle", source: "", problem: null }; },
     get hostBusy() { return Boolean(hostController?.busy); },
     get autosaving() { return Boolean(timers.size); },
-    get hostModesAvailable() { return device?.productId === 0x4015; },
+    get hostModesAvailable() { return Boolean(hostController); },
     identity, isCurrent, announce, intent, edit, connect, disconnect, scheduleObservation, startRecording,
-    startHost: (mode, setting, options) => device?.productId === 0x4011
-      ? Promise.reject(new Error("Host lighting over the 2.4 GHz receiver is not verified."))
-      : hostController?.start(mode, setting, options),
+    startHost: (mode, setting, options) => hostController?.start(mode, setting, options),
     updateHost: setting => hostController?.update(setting), stopHost,
     destroy() {
       if (destroying) return destroying;
