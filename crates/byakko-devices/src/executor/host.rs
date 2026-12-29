@@ -201,6 +201,11 @@ mod tests {
         assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), "frame");
         worker.stop_host(ticket, None);
         assert!(worker.update_host(update(3)).is_err());
+        assert!(
+            worker
+                .send_host_frame(ticket, crate::HostFrame::Rgb([2; 3]))
+                .is_err()
+        );
         assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), "finish");
         assert!(matches!(event(&worker).kind, HostEventKind::Started));
         assert!(
@@ -614,8 +619,10 @@ impl Host {
             let frame = {
                 let mut state = self.state.lock().unwrap();
                 loop {
-                    if let Some(problem) = state.stop.take() {
-                        break Some(Err(problem));
+                    // Consume only the reason. Clearing the outer stop marker
+                    // would reopen the queue while the worker leaves this lock.
+                    if let Some(problem) = &mut state.stop {
+                        break Some(Err(problem.take()));
                     }
                     if state.closed || generation.load(Ordering::Acquire) != ticket.generation {
                         break None;
@@ -673,7 +680,7 @@ impl Host {
         };
         {
             let mut state = self.state.lock().unwrap();
-            state.stop = Some(problem.clone());
+            state.stop = Some(None);
             state.frame = None;
             state.setting = None;
         }
