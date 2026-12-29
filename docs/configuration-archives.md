@@ -35,11 +35,16 @@ capture. These transitions are tested without device access.
 change counts without device access. It does not establish that CURRENT still
 matches the keyboard; Apply always rechecks that itself.
 
-The addressed index0 picture is captured. The official Nia87 path exposes three
-global picture-effect options, but its selected bulk color reader/writer address
-index0; these are not established as three editable banks. See the
-[selected-path audit](../Research/picture-selector-audit.md). The archive does
-not claim to cover any undiscovered firmware banks.
+Ordinary diagnostic capture reads the current index-zero picture without
+switching effects (version 1). The picture returned at that address depends
+on the selected per-key layer. A confirmed factory reset also produces a
+version 2 backup. It preserves the original `picture` and adds
+`lighting_layers` in layer order 1, 2, 3 with 128 RGB triples per layer.
+If a per-key layer was already selected, its initial picture is reused.
+Byakko checks each other selector, reads its picture, then restores and
+compares the full 64-byte lighting reply before saving the complete backup.
+The single-picture developer restore path rejects version 2 to avoid
+discarding layer data. See the [reset workflow](nia87-parity.md#reset-scope-and-evidence).
 
 Historical capture evidence: on the attached Windows Nia87, the first live
 capture saved a 139,657-byte archive. Inspection found 50 macro slots (one nonempty),

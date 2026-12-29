@@ -8,7 +8,10 @@ use super::{
 };
 use byakko_core::contract::{ApplyFailure, Recovery};
 use byakko_core::model::archive::NativeArchive;
-use byakko_protocol::nia87::{archive_adapter, protocol};
+use byakko_protocol::nia87::{
+    archive_adapter, configuration::Configuration, lighting::Lighting, protocol,
+    reset_backup::Capture,
+};
 
 /// A reset has no reversible setter. Capture on the same locked handle and do
 /// not submit the command until the full before-image has been persisted.
@@ -20,7 +23,13 @@ pub(super) fn factory_reset(
     let device = session.device();
     let config =
         capture_configuration_on_device(selection, device, |_, _| {}).map_err(not_attempted)?;
-    let archive = archive_adapter::encode(&config).map_err(not_attempted)?;
+    let archive = capture_reset_backup(
+        config,
+        backup_dir,
+        |report| write_lighting_report(device, report),
+        || read_lighting_on_device(device),
+        || read_picture_on_device(device),
+    )?;
     reset_with_backup(
         archive,
         backup_dir,
@@ -32,6 +41,68 @@ pub(super) fn factory_reset(
         },
         std::thread::sleep,
     )
+}
+
+fn capture_reset_backup(
+    config: Configuration,
+    directory: &std::path::Path,
+    mut write_lighting: impl FnMut(&[u8; 64]) -> Result<()>,
+    mut read_lighting: impl FnMut() -> Result<Lighting>,
+    mut read_picture: impl FnMut() -> Result<Vec<[u8; 3]>>,
+) -> ApplyResult<NativeArchive> {
+    let original = archive_adapter::encode(&config).map_err(not_attempted)?;
+    let mut capture = Capture::new(config).map_err(not_attempted)?;
+    let fallback = save_encoded_backup(directory, "before-reset-selection", &original.bytes)
+        .map_err(|error| {
+            not_attempted(format!(
+                "Could not save the backup before selecting picture layers in {}. {error}",
+                directory.display()
+            ))
+        })?;
+
+    let mut selector_started = false;
+    let captured = (|| -> Result<()> {
+        while let Some(report) = capture.select_report() {
+            track_configuration_setter(write_lighting(&report), &mut selector_started)?;
+            capture.check_selector(&read_lighting()?)?;
+            capture.record(read_picture()?)?;
+        }
+        Ok(())
+    })();
+
+    if selector_started {
+        let restore = write_lighting(&capture.restore_report());
+        // The setter can return an error after submission, so check the actual
+        // lighting even then. Never send the restoration a second time.
+        let verified = read_lighting().and_then(|actual| Ok(capture.verify_restore(&actual)?));
+        if let Err(error) = verified {
+            let mut message = format!("Could not verify original lighting after backup. {error}");
+            if let Err(error) = restore {
+                message.push_str(&format!(" Lighting restore send failed: {error}."));
+            }
+            if let Err(error) = captured {
+                message.push_str(&format!(" Picture backup stopped: {error}."));
+            }
+            return Err(ApplyFailure {
+                message: format!("{message} Initial backup: {}", fallback.path().display()),
+                recovery: Recovery::Failed,
+            });
+        }
+    }
+
+    captured
+        .and_then(|()| Ok(capture.finish()?))
+        .map_err(|error| ApplyFailure {
+            message: format!(
+                "Could not capture all picture layers. {error}. Initial backup: {}",
+                fallback.path().display(),
+            ),
+            recovery: if selector_started {
+                Recovery::Verified
+            } else {
+                Recovery::NotAttempted
+            },
+        })
 }
 
 fn reset_with_backup(
@@ -545,10 +616,11 @@ mod evidence_tests {
 
 #[cfg(test)]
 mod reset_tests {
-    use super::{archive_adapter, reset_with_backup};
+    use super::{Lighting, archive_adapter, capture_reset_backup, reset_with_backup};
     use byakko_core::{contract::Recovery, model::archive::NativeArchive};
+    use byakko_protocol::nia87::configuration::{Configuration, decode_reset};
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         fs,
         path::{Path, PathBuf},
         time::{Duration, SystemTime, UNIX_EPOCH},
@@ -566,14 +638,25 @@ mod reset_tests {
     }
 
     fn archive() -> NativeArchive {
-        let mut original = crate::nia87::configuration::tests::example();
+        let mut original = picture_fixture();
         original.keymaps.function[0] = [0x0a, 0x0d, 0, 0];
         original.keymaps.base[91] = [0, 0, 0x48, 0];
         original.picture[91] = [9, 47, 81];
-        archive_adapter::encode(&original).unwrap()
+        let mut capture = super::Capture::new(original.clone()).unwrap();
+        for index in 0..3 {
+            let report = capture.select_report().unwrap();
+            capture.check_selector(&reply_to_setter(report)).unwrap();
+            capture.record(vec![[index, 1, 2]; 128]).unwrap();
+        }
+        capture.verify_restore(&original.lighting).unwrap();
+        capture.finish().unwrap()
     }
 
     fn saved_backup(directory: &Path, expected: &NativeArchive) -> PathBuf {
+        saved_section(directory, "before-factory-reset-", expected)
+    }
+
+    fn saved_section(directory: &Path, prefix: &str, expected: &NativeArchive) -> PathBuf {
         let mut files = fs::read_dir(directory).unwrap();
         let path = files.next().unwrap().unwrap().path();
         assert!(files.next().is_none());
@@ -581,10 +664,207 @@ mod reset_tests {
             path.file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("before-factory-reset-")
+                .starts_with(prefix)
         );
         assert_eq!(fs::read(&path).unwrap(), expected.bytes);
         path
+    }
+
+    fn picture_fixture() -> Configuration {
+        let mut config = crate::nia87::configuration::tests::example();
+        let mut raw = [0; 64];
+        raw[..8].copy_from_slice(&[0x87, 19, 2, 2, 8, 250, 255, 250]);
+        config.lighting = Lighting::decode(&raw).unwrap();
+        config
+    }
+
+    fn reply_to_setter(report: [u8; 64]) -> Lighting {
+        let mut raw = [0; 64];
+        raw[0] = 0x87;
+        raw[1..8].copy_from_slice(&report[1..8]);
+        Lighting::decode(&raw).unwrap()
+    }
+
+    #[test]
+    fn layer_backup_confirms_each_selector_and_restores_before_returning() {
+        let directory = scratch_directory();
+        let original = picture_fixture();
+        let initial = archive_adapter::encode(&original).unwrap();
+        let last = Cell::new([0; 64]);
+        let events = RefCell::new(Vec::new());
+        let complete = capture_reset_backup(
+            original.clone(),
+            &directory,
+            |report| {
+                let selector = (report[1], report[4] >> 4);
+                events.borrow_mut().push(("set", selector));
+                assert_eq!(report[0], 0x07);
+                assert_eq!(report[3], 2);
+                saved_section(&directory, "before-reset-selection-", &initial);
+                last.set(*report);
+                Ok(())
+            },
+            || {
+                let report = last.get();
+                events
+                    .borrow_mut()
+                    .push(("read", (report[1], report[4] >> 4)));
+                Ok(reply_to_setter(report))
+            },
+            || {
+                let report = last.get();
+                events
+                    .borrow_mut()
+                    .push(("picture", (report[1], report[4] >> 4)));
+                Ok(vec![[1, report[4] >> 4, 5]; 128])
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            events.into_inner(),
+            [
+                ("set", (13, 0)),
+                ("read", (13, 0)),
+                ("picture", (13, 0)),
+                ("set", (13, 1)),
+                ("read", (13, 1)),
+                ("picture", (13, 1)),
+                ("set", (13, 2)),
+                ("read", (13, 2)),
+                ("picture", (13, 2)),
+                ("set", (19, 0)),
+                ("read", (19, 0)),
+            ]
+        );
+        assert_eq!(complete.format_id, "byakko-configuration-v2");
+        let (config, layers) = decode_reset(&complete.bytes).unwrap();
+        assert_eq!(config, original);
+        for (layer, colors) in layers.iter().enumerate() {
+            assert_eq!(colors, &vec![[1, layer as u8, 5]; 128]);
+        }
+        fs::remove_file(saved_section(
+            &directory,
+            "before-reset-selection-",
+            &initial,
+        ))
+        .unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn fallback_backup_failure_prevents_switching_picture_layers() {
+        let directory = scratch_directory();
+        let blocker = directory.join("regular-file");
+        fs::write(&blocker, b"existing file").unwrap();
+        let error = capture_reset_backup(
+            picture_fixture(),
+            &blocker,
+            |_| panic!("must back up the original selector before a lighting write"),
+            || panic!("must back up the original selector before a lighting read"),
+            || panic!("must back up the original selector before a picture read"),
+        )
+        .unwrap_err();
+        assert_eq!(error.recovery, Recovery::NotAttempted);
+        assert_eq!(fs::read(&blocker).unwrap(), b"existing file");
+        fs::remove_file(blocker).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn selector_mismatch_skips_picture_read_and_restores_once() {
+        for restore_matches in [true, false] {
+            let directory = scratch_directory();
+            let original = picture_fixture();
+            let initial = archive_adapter::encode(&original).unwrap();
+            let last = Cell::new([0; 64]);
+            let events = RefCell::new(Vec::new());
+            let error = capture_reset_backup(
+                original.clone(),
+                &directory,
+                |report| {
+                    events.borrow_mut().push(("set", report[1]));
+                    last.set(*report);
+                    Ok(())
+                },
+                || {
+                    let report = last.get();
+                    events.borrow_mut().push(("read", report[1]));
+                    if report[1] == 19 && !restore_matches {
+                        return Ok(reply_to_setter([0; 64]));
+                    }
+                    Ok(original.lighting.clone())
+                },
+                || panic!("the selected layer was not verified"),
+            )
+            .unwrap_err();
+            assert_eq!(
+                events.into_inner(),
+                [("set", 13), ("read", 13), ("set", 19), ("read", 19)]
+            );
+            assert_eq!(
+                error.recovery,
+                if restore_matches {
+                    Recovery::Verified
+                } else {
+                    Recovery::Failed
+                }
+            );
+            let backup = saved_section(&directory, "before-reset-selection-", &initial);
+            assert!(error.message.contains(&backup.display().to_string()));
+            fs::remove_file(backup).unwrap();
+            fs::remove_dir(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn first_selector_send_failure_restores_only_when_it_may_have_run() {
+        use super::super::transport::SetterNotAttempted;
+        use byakko_protocol::nia87::receiver::RelayError;
+
+        for attempted in [true, false] {
+            let directory = scratch_directory();
+            let original = picture_fixture();
+            let initial = archive_adapter::encode(&original).unwrap();
+            let writes = RefCell::new(Vec::new());
+            let read = Cell::new(false);
+            let error = capture_reset_backup(
+                original.clone(),
+                &directory,
+                |report| {
+                    writes.borrow_mut().push(report[1]);
+                    match report[1] {
+                        13 if attempted => Err("selector send failed after submission".into()),
+                        13 => Err(Box::new(SetterNotAttempted::new(
+                            RelayError::KeyboardOffline.into(),
+                        ))),
+                        19 => Err("restoration transport report uncertain".into()),
+                        _ => panic!("unexpected lighting effect"),
+                    }
+                },
+                || {
+                    assert!(!read.replace(true));
+                    Ok(original.lighting.clone())
+                },
+                || panic!("failed selector submission cannot precede a picture read"),
+            )
+            .unwrap_err();
+            if attempted {
+                assert_eq!(writes.into_inner(), [13, 19]);
+                assert!(read.get());
+                assert_eq!(error.recovery, Recovery::Verified);
+            } else {
+                assert_eq!(writes.into_inner(), [13]);
+                assert!(!read.get());
+                assert_eq!(error.recovery, Recovery::NotAttempted);
+            }
+            fs::remove_file(saved_section(
+                &directory,
+                "before-reset-selection-",
+                &initial,
+            ))
+            .unwrap();
+            fs::remove_dir(directory).unwrap();
+        }
     }
 
     #[test]

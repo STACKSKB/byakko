@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 pub struct ArchiveCapabilities {
     pub backend_id: String,
     pub format_id: String,
+    /// A reset can require a more complete backup than a read-only capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_format_id: Option<String>,
     pub max_bytes: u32,
 }
 

@@ -52,6 +52,9 @@ pub fn view<'a>(
         text("Whole-configuration restore is unavailable in this alpha.").into(),
     ]);
     if let Some(archive) = capture.captured() {
+        if capture.capabilities().reset_format_id.as_ref() == Some(&archive.format_id) {
+            content = content.push(text("Pre-reset backup includes all three lighting layers."));
+        }
         content = content.push(text(format!(
             "Last successful capture: {} bytes",
             archive.bytes.len()

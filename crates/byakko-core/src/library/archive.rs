@@ -1,7 +1,7 @@
 //! One retained diagnostic capture, independent of editable feature caches.
 use crate::{
     model::archive::{ArchiveCapabilities, NativeArchive},
-    validation::archive::{validate_archive, validate_capabilities},
+    validation::archive::{validate_capabilities, validate_format},
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -43,8 +43,26 @@ impl Capture {
         &mut self,
         result: Result<NativeArchive, String>,
     ) -> Result<(), CaptureProblem> {
+        self.accept_capture(result, false)
+    }
+    pub(crate) fn accept_reset(&mut self, archive: NativeArchive) -> Result<(), CaptureProblem> {
+        self.accept_capture(Ok(archive), true)
+    }
+    fn accept_capture(
+        &mut self,
+        result: Result<NativeArchive, String>,
+        reset: bool,
+    ) -> Result<(), CaptureProblem> {
         let result = result.map_err(CaptureProblem::Capture).and_then(|archive| {
-            validate_archive(&self.capabilities, &archive)
+            let format_id = if reset {
+                self.capabilities
+                    .reset_format_id
+                    .as_deref()
+                    .ok_or_else(|| CaptureProblem::InvalidResult("No reset backup format".into()))?
+            } else {
+                &self.capabilities.format_id
+            };
+            validate_format(&self.capabilities, format_id, &archive)
                 .map_err(CaptureProblem::InvalidResult)?;
             Ok(archive)
         });

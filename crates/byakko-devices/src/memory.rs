@@ -943,6 +943,7 @@ pub fn demo() -> Result<MemoryDevice, String> {
             archive::ArchiveCapabilities {
                 backend_id: "memory".into(),
                 format_id: "memory-demo-v1".into(),
+                reset_format_id: None,
                 max_bytes: 1024 * 1024,
             },
             archive::NativeArchive {

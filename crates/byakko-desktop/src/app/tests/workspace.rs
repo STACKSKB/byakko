@@ -500,6 +500,12 @@ fn factory_reset_dialog_can_be_cancelled_and_rejects_a_stale_connection() {
             .iter()
             .any(|label| label == "Factory reset this Nia87?")
     );
+    assert!(
+        rendered_text(&app)
+            .iter()
+            .any(|label| label.contains("temporarily")
+                && label.contains("all three lighting layers"))
+    );
 
     let [cancel] = click_text(&app, "Cancel").try_into().unwrap();
     assert!(matches!(cancel, Message::CancelFactoryReset));

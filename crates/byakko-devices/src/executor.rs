@@ -472,7 +472,7 @@ impl DeviceCall<'_> {
 fn invalidates_catalog(payload: &CompletionPayload) -> bool {
     match payload {
         CompletionPayload::FactoryReset(result) => {
-            !matches!(result, Err(e) if e.recovery == Recovery::NotAttempted)
+            byakko_core::contract::reset_may_have_run(result)
         }
         // A successful macro write changes a scanned slot. A rejected macro
         // apply leaves the catalog intact, like every other pre-command reject.

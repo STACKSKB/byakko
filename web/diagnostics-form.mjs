@@ -14,7 +14,8 @@ export function createDiagnosticsForm({doc, win, runtime, hasPreview, confirmDis
     if (!archive) { panel.append(node(doc, "p", "This keyboard does not advertise diagnostic archives.", "muted")); return; }
     const card = node(doc, "div", undefined, "card");
     card.append(node(doc, "h3", "Native archive"));
-    card.append(node(doc, "p", `Format: ${archive.capabilities.format_id} · Limit: ${archive.capabilities.max_bytes} bytes`, "muted"));
+    card.append(node(doc, "p", `Format: ${archive.formatId} · Limit: ${archive.capabilities.max_bytes} bytes`, "muted"));
+    if (archive.formatId === archive.capabilities.reset_format_id) card.append(node(doc, "p", "Pre-reset backup includes all three lighting layers."));
     if (archive.status.kind === "ready") card.append(node(doc, "p", `${archive.capturedBytes} bytes captured.`, "muted"));
     else if (archive.status.kind === "failed") {
       card.append(node(doc, "p", `Latest capture failed: ${archive.status.problem}`, "error"));
@@ -40,11 +41,11 @@ export function createDiagnosticsForm({doc, win, runtime, hasPreview, confirmDis
         const target = runtime.identity();
         const confirmed = await confirmDiscard({
           title: "Factory reset this Nia87?",
-          description: "This can erase key assignments, macros, lighting and settings. Byakko saves a local backup first, including only the active lighting picture. There is no automatic restore. Local galleries stay intact. Keep the keyboard connected.",
+          description: "This can erase assignments, macros, lighting and settings. Byakko temporarily switches effects to back up all three lighting layers before resetting. Local galleries stay intact. There is no automatic restore. Keep the keyboard connected.",
           cancelLabel: "Cancel", confirmLabel: "Reset keyboard"
         });
         if (!confirmed || !runtime.isCurrent(target) || hasPreview()) return;
-        runtime.announce("Backing up the keyboard and sending reset. Keep the keyboard connected.");
+        runtime.announce("Backing up all three lighting layers before reset. Keep the keyboard connected.");
         await runtime.intent({type:"factoryReset", generation:target.generation});
       }, !enabled, "danger"));
     panel.append(reset);

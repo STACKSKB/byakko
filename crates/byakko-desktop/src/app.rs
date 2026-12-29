@@ -1346,7 +1346,7 @@ impl App {
             command.payload,
             byakko_core::contract::CommandPayload::FactoryReset
         ) {
-            "Backing up the keyboard and sending reset. Keep the keyboard connected.".into()
+            "Backing up all three lighting layers before reset. Keep the keyboard connected.".into()
         } else {
             String::new()
         };
@@ -1594,17 +1594,22 @@ impl App {
             Outcome::FactoryReset(result) => {
                 if let Err(failure) = result {
                     self.closing = Closing::Open;
-                    self.notice =
-                        if failure.recovery == byakko_core::contract::Recovery::NotAttempted {
-                            format!("Reset was not sent. {}", failure.message)
-                        } else {
-                            self.picture = picture::Form::default();
-                            self.lighting.mode = None;
-                            format!(
-                                "Reset status unknown. Read or reconnect before editing. {}",
-                                failure.message
-                            )
-                        };
+                    use byakko_core::contract::Recovery;
+                    if matches!(failure.recovery, Recovery::Failed | Recovery::Unverified) {
+                        self.picture = picture::Form::default();
+                        self.lighting.mode = None;
+                    }
+                    let status = match failure.recovery {
+                        Recovery::NotAttempted => "Reset was not sent.",
+                        Recovery::Verified => "Reset was not sent. Original lighting restored.",
+                        Recovery::Failed => {
+                            "Reset was not sent. Read Lighting to check the current effect."
+                        }
+                        Recovery::Unverified => {
+                            "Reset status unknown. Read or reconnect before editing."
+                        }
+                    };
+                    self.notice = format!("{status} {}", failure.message);
                     return Task::none();
                 }
                 self.files.form.saved_capture = None;

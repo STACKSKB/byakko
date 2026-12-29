@@ -8,12 +8,12 @@ use byakko_core::{
         ApplyFailure, Command, CommandPayload, Completion, CompletionPayload, FeatureCommand,
         FeatureResult, Recovery,
     },
-    model::{keymap, lighting, macros, picture, settings},
+    model::{archive::NativeArchive, keymap, lighting, macros, picture, settings},
 };
 use byakko_protocol::nia87::{
     adapter, archive_adapter, configuration, lighting as native_lighting, lighting_adapter,
     macro_adapter, macros as native_macros, picture_adapter, protocol, recovery_keymaps,
-    settings as native_settings, settings_adapter,
+    reset_backup, settings as native_settings, settings_adapter,
 };
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -89,6 +89,15 @@ enum ArchiveStage {
     Macro(u8),
 }
 
+enum ResetCaptureStage {
+    InitialBackup,
+    Select,
+    CheckSelector,
+    ReadPicture,
+    Restore { cause: Option<String> },
+    VerifyRestore { cause: Option<String> },
+}
+
 #[derive(Default)]
 struct ArchiveCapture {
     keymaps: Option<adapter::Snapshot>,
@@ -102,7 +111,11 @@ enum Plan {
     ReadKeymap,
     ReadLighting,
     ReadSettings,
-    FactoryReset(byakko_core::model::archive::NativeArchive),
+    FactoryReset(NativeArchive),
+    CaptureReset {
+        capture: reset_backup::Capture,
+        stage: ResetCaptureStage,
+    },
     ReadArchive {
         stage: ArchiveStage,
         capture: ArchiveCapture,
@@ -730,24 +743,17 @@ impl BrowserOperation {
                     Err(error) => self.read_failed(error),
                 }
             }
-            ArchiveStage::Lighting => {
-                let result = self
-                    .replies
-                    .lighting
-                    .ok_or("Missing lighting response".to_owned())
-                    .and_then(|bytes| native_lighting::Lighting::decode(&bytes));
-                match result {
-                    Ok(lighting) => {
-                        capture.lighting = Some(lighting);
-                        self.plan = Plan::ReadArchive {
-                            stage: ArchiveStage::Settings,
-                            capture,
-                        };
-                        self.settings_read();
-                    }
-                    Err(error) => self.read_failed(error),
+            ArchiveStage::Lighting => match self.lighting_native() {
+                Ok(lighting) => {
+                    capture.lighting = Some(lighting);
+                    self.plan = Plan::ReadArchive {
+                        stage: ArchiveStage::Settings,
+                        capture,
+                    };
+                    self.settings_read();
                 }
-            }
+                Err(error) => self.read_failed(error),
+            },
             ArchiveStage::Settings => match self.settings_native() {
                 Ok(settings) => {
                     capture.settings = Some(settings);
@@ -790,26 +796,15 @@ impl BrowserOperation {
                             picture: capture.picture.expect("picture captured before macros"),
                             settings: capture.settings.expect("settings captured before macros"),
                         };
-                        match archive_adapter::encode(&config) {
-                            Ok(archive)
-                                if matches!(self.command.payload, CommandPayload::FactoryReset) =>
-                            {
-                                self.backup(
-                                    "factory-reset",
-                                    json!(archive),
-                                    json!({"action":"factory-reset"}),
-                                );
-                                self.write(
-                                    protocol::factory_reset_report(),
-                                    protocol::RESET_BEFORE_MS,
-                                    protocol::RESET_SETTLE_MS,
-                                );
-                                self.plan = Plan::FactoryReset(archive);
+                        if matches!(self.command.payload, CommandPayload::FactoryReset) {
+                            self.start_reset_capture(config);
+                        } else {
+                            match archive_adapter::encode(&config) {
+                                Ok(archive) => self.complete(CompletionPayload::Archive(
+                                    FeatureResult::Read(Ok(archive)),
+                                )),
+                                Err(error) => self.read_failed(error),
                             }
-                            Ok(archive) => self.complete(CompletionPayload::Archive(
-                                FeatureResult::Read(Ok(archive)),
-                            )),
-                            Err(error) => self.read_failed(error),
                         }
                     }
                 }
@@ -818,13 +813,158 @@ impl BrowserOperation {
         }
     }
 
+    fn start_reset_capture(&mut self, config: configuration::Configuration) {
+        match archive_adapter::encode(&config).and_then(|archive| {
+            reset_backup::Capture::new(config).map(|capture| (archive, capture))
+        }) {
+            Ok((archive, capture)) => {
+                self.backup(
+                    "factory-reset-start",
+                    json!(archive),
+                    json!({"action":"capture-lighting-layers"}),
+                );
+                self.plan = Plan::CaptureReset {
+                    capture,
+                    stage: ResetCaptureStage::InitialBackup,
+                };
+            }
+            Err(error) => self.read_failed(error),
+        }
+    }
+
+    fn select_reset_layer(&mut self, capture: reset_backup::Capture) {
+        if let Some(report) = capture.select_report() {
+            self.write(report, 0, 500);
+            self.plan = Plan::CaptureReset {
+                capture,
+                stage: ResetCaptureStage::Select,
+            };
+        } else {
+            self.begin_reset_restore(capture, None);
+        }
+    }
+
+    fn begin_reset_restore(&mut self, capture: reset_backup::Capture, cause: Option<String>) {
+        // A failed picture exchange can leave more pages queued for the wrong layer.
+        self.queue.clear();
+        self.write(capture.restore_report(), 0, 500);
+        self.plan = Plan::CaptureReset {
+            capture,
+            stage: ResetCaptureStage::Restore { cause },
+        };
+    }
+
+    fn reset_capture_failed(&mut self, capture: reset_backup::Capture, error: String) {
+        if self.setter_attempted {
+            self.begin_reset_restore(capture, Some(error));
+        } else {
+            self.read_failed(error);
+        }
+    }
+
+    fn reset_restore_failed(&mut self, cause: Option<String>, error: String) {
+        let message = format!("Original lighting could not be restored and verified: {error}");
+        let message = match cause {
+            Some(cause) => format!("{cause}; {message}"),
+            None => message,
+        };
+        self.failed(message, Recovery::Failed);
+    }
+
+    fn reset_capture_stage_done(
+        &mut self,
+        mut capture: reset_backup::Capture,
+        stage: ResetCaptureStage,
+    ) {
+        match stage {
+            ResetCaptureStage::InitialBackup => self.select_reset_layer(capture),
+            ResetCaptureStage::Select => {
+                self.lighting_read(ReplyTag::Lighting);
+                self.plan = Plan::CaptureReset {
+                    capture,
+                    stage: ResetCaptureStage::CheckSelector,
+                };
+            }
+            ResetCaptureStage::CheckSelector => {
+                let result = self
+                    .lighting_native()
+                    .and_then(|lighting| capture.check_selector(&lighting));
+                match result {
+                    Ok(()) => {
+                        self.archive_picture_read();
+                        self.plan = Plan::CaptureReset {
+                            capture,
+                            stage: ResetCaptureStage::ReadPicture,
+                        };
+                    }
+                    Err(error) => self.reset_capture_failed(capture, error),
+                }
+            }
+            ResetCaptureStage::ReadPicture => {
+                let result = native_lighting::user_picture_from_pages(&self.replies.picture)
+                    .and_then(|picture| capture.record(picture));
+                match result {
+                    Ok(()) => self.select_reset_layer(capture),
+                    Err(error) => self.reset_capture_failed(capture, error),
+                }
+            }
+            ResetCaptureStage::Restore { cause } => {
+                self.lighting_read(ReplyTag::Lighting);
+                self.plan = Plan::CaptureReset {
+                    capture,
+                    stage: ResetCaptureStage::VerifyRestore { cause },
+                };
+            }
+            ResetCaptureStage::VerifyRestore { cause } => {
+                if let Err(error) = self
+                    .lighting_native()
+                    .and_then(|lighting| capture.verify_restore(&lighting))
+                {
+                    self.reset_restore_failed(cause, error);
+                } else if let Some(cause) = cause {
+                    self.failed(
+                        format!("{cause}; original lighting restored and verified"),
+                        Recovery::Verified,
+                    );
+                } else {
+                    match capture.finish() {
+                        Ok(archive) => self.prepare_reset_write(archive),
+                        Err(error) => self.failed(
+                            format!("{error}; original lighting restored and verified"),
+                            Recovery::Verified,
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepare_reset_write(&mut self, archive: NativeArchive) {
+        // Selector writes belong to the verified capture. Track the reset attempt separately.
+        self.setter_attempted = false;
+        self.backup(
+            "factory-reset",
+            json!(archive),
+            json!({"action":"factory-reset"}),
+        );
+        self.write(
+            protocol::factory_reset_report(),
+            protocol::RESET_BEFORE_MS,
+            protocol::RESET_SETTLE_MS,
+        );
+        self.plan = Plan::FactoryReset(archive);
+    }
+
     fn fail_step(&mut self, error: String) {
-        let current = self.current.clone();
-        if matches!(current, Step::Backup(_)) {
-            self.failed(
-                format!("Backup storage failed before any setter: {error}"),
-                Recovery::NotAttempted,
-            );
+        if matches!(self.current, Step::Backup(_)) {
+            let message = if matches!(self.plan, Plan::FactoryReset(_)) {
+                format!(
+                    "Complete factory-reset backup could not be saved: {error}; original lighting restored and verified"
+                )
+            } else {
+                format!("Backup storage failed before any setter: {error}")
+            };
+            self.failed(message, Recovery::NotAttempted);
             return;
         }
         let plan = std::mem::replace(&mut self.plan, Plan::Terminal);
@@ -836,6 +976,12 @@ impl BrowserOperation {
             | Plan::ReadPicture
             | Plan::ReadMacro { .. }
             | Plan::ReadCatalog { .. } => self.read_failed(error),
+            Plan::CaptureReset {
+                stage:
+                    ResetCaptureStage::Restore { cause } | ResetCaptureStage::VerifyRestore { cause },
+                ..
+            } => self.reset_restore_failed(cause, error),
+            Plan::CaptureReset { capture, .. } => self.reset_capture_failed(capture, error),
             Plan::FactoryReset(_) | Plan::ApplyLighting { .. } | Plan::ApplyPicture { .. } => self
                 .failed(
                     format!("Transport outcome is unknown: {error}; backup retained"),
@@ -1337,6 +1483,11 @@ impl BrowserOperation {
         native_settings::Settings::decode(debounce, auto_os, sleep, options)
     }
 
+    fn lighting_native(&self) -> Result<native_lighting::Lighting, String> {
+        let bytes = self.replies.lighting.ok_or("Missing lighting response")?;
+        native_lighting::Lighting::decode(&bytes)
+    }
+
     fn next(&mut self) {
         if let Some(step) = self.queue.pop_front() {
             self.current = step;
@@ -1381,6 +1532,7 @@ impl BrowserOperation {
             Plan::FactoryReset(archive) => {
                 self.complete(CompletionPayload::FactoryReset(Ok(archive)))
             }
+            Plan::CaptureReset { capture, stage } => self.reset_capture_stage_done(capture, stage),
             Plan::ReadArchive { stage, capture } => self.archive_stage_done(capture, stage),
             Plan::ReadPicture => {
                 let result = self

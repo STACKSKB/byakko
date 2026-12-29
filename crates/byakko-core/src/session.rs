@@ -168,7 +168,11 @@ impl Session {
     pub fn check_factory_reset(&self) -> Result<(), String> {
         self.idle()?;
         self.connected()?;
-        if self.descriptor().backend_id != "nia87" || self.archive.is_none() {
+        if self
+            .archive
+            .as_ref()
+            .is_none_or(|capture| capture.capabilities().reset_format_id.is_none())
+        {
             return Err("Factory reset is unavailable for this keyboard".into());
         }
         if self.has_unsaved_changes() {
@@ -1150,12 +1154,21 @@ impl Session {
         let direction = ticket.direction;
         let outcome = match (&ticket.feature, direction, completion.payload) {
             (Feature::FactoryReset, Direction::Save, CompletionPayload::FactoryReset(result)) => {
-                if !matches!(&result, Err(failure) if failure.recovery == Recovery::NotAttempted) {
+                if crate::contract::reset_may_have_run(&result) {
                     self.invalidate_configuration();
+                } else if let Err(failure) = &result
+                    && failure.recovery == Recovery::Failed
+                {
+                    if let Some(lighting) = &mut self.lighting {
+                        lighting.accept_apply(Err(failure.clone()));
+                    }
+                    if let Some(picture) = &mut self.picture {
+                        picture.invalidate();
+                    }
                 }
                 Outcome::FactoryReset(result.and_then(|archive| {
                     self.archive.as_mut().expect("reset requires capture support")
-                        .accept(Ok(archive)).map_err(|_| ApplyFailure {
+                        .accept_reset(archive).map_err(|_| ApplyFailure {
                             message: "Reset sent but the returned backup was invalid. Read the keyboard before editing.".into(),
                             recovery: Recovery::Unverified,
                         })

@@ -629,20 +629,98 @@ const tests = [
   ...[TestDevice, ReceiverDevice].map(Device => [`factory reset backs up, sends once and refreshes on ${Device.name}`, async h => {
     button(h.root, "Diagnostics").click();
     const keyboard = h.device.keyboard ?? h.device;
-    const sends = () => keyboard.calls.filter(call => call.kind === "send" && call.report[0] === 2);
-    const initial = keyboard.calls.length;
-    button(h.root, "Factory reset").click();
-    button(h.root.querySelector("dialog[open]"), "Cancel").click(); await tick();
-    assert(initial === keyboard.calls.length && !h.storage.records.length, "Cancelled reset touched device or storage");
-    keyboard.beforeSend = report => {
-      if (report[0] === 2) assert(h.storage.records.at(-1)?.record.feature === "factory-reset", "Reset before backup");
+    // Begin with Wave, whose selected option exposes a different picture from layer one.
+    keyboard.lighting.set([4, 2, 3, 0x17, 44, 88, 132], 1);
+    const originalLighting = [...keyboard.lighting];
+    const layers = keyboard.pictures.map(picture =>
+      Array.from({length: 128}, (_, index) => [...picture.slice(index * 3, index * 3 + 3)]));
+    const originalPicture = layers[originalLighting[4] >> 4];
+    const equal = (actual, expected) => JSON.stringify(actual) === JSON.stringify(expected);
+    let previousRecords = 0;
+    const features = () => h.storage.records.slice(previousRecords).map(entry => entry.record.feature);
+    const sends = () => keyboard.calls.filter(call => call.kind === "send" && call.report[0] === 0x02);
+    const dialog = () => h.root.querySelector("dialog[open]");
+    const requestReset = () => {
+      button(h.root, "Factory reset").click();
+      assert(dialog()?.textContent.includes("all three lighting layers") &&
+        dialog().textContent.includes("temporarily"), "Reset confirmation omits the temporary layer changes");
     };
-    button(h.root, "Factory reset").click();
-    button(h.root.querySelector("dialog[open]"), "Reset keyboard").click();
+    const initial = keyboard.calls.length;
+    requestReset();
+    button(dialog(), "Cancel").click(); await tick();
+    assert(!dialog() && initial === keyboard.calls.length && !features().length,
+      "Cancelled reset touched device or storage");
+
+    let events = [];
+    let failFinalBackup = true;
+    const storageError = "Synthetic final backup storage failure";
+    h.storage.beforeSave = record => {
+      events.push({ action: record.feature, lighting: [...keyboard.lighting] });
+      if (failFinalBackup && record.feature === "factory-reset") throw new Error(storageError);
+    };
+    keyboard.beforeSend = report => {
+      const common = { saved: features(), lighting: [...keyboard.lighting] };
+      if (report[0] === 0x07) {
+        if (report[1] === 13) events.push({ action: "select", layer: report[4] >> 4, ...common });
+        else events.push({ action: "restore", ...common });
+      }
+      if (report[0] === 0x02) events.push({ action: "reset", ...common });
+    };
+    keyboard.beforeReceive = request => {
+      if (request[0] === 0x87 && events.at(-1)?.action === "restore") {
+        events.push({ action: "verify restore", lighting: [...keyboard.lighting] });
+      }
+    };
+    const checkCapture = resetSent => {
+      const order = ["factory-reset-start", "select", "select", "select", "restore", "verify restore", "factory-reset"];
+      if (resetSent) order.push("reset");
+      assert(equal(events.map(event => event.action), order), "Wrong backup, selector, restore or reset order");
+      const selected = events.filter(event => event.action === "select");
+      assert(equal(selected.map(event => event.layer).sort(), [0, 1, 2]), "Did not select each lighting layer once");
+      assert(selected.every(event => equal(event.saved, ["factory-reset-start"])),
+        "Temporary selector sent before the starting backup was committed");
+      assert(equal(events.find(event => event.action === "verify restore").lighting, originalLighting),
+        "Lighting readback did not match the original effect");
+      assert(equal(events.find(event => event.action === "factory-reset").lighting, originalLighting),
+        "Original lighting was not restored before saving the complete backup");
+      if (resetSent) {
+        const reset = events.at(-1);
+        assert(equal(reset.saved, ["factory-reset-start", "factory-reset"]), "Reset sent before both backups were committed");
+        assert(equal(reset.lighting, originalLighting), "Reset sent before restoring original lighting");
+      }
+    };
+
+    requestReset();
+    button(dialog(), "Reset keyboard").click();
+    await until(() => !h.app.view.busy && h.root.textContent.includes(storageError));
+    checkCapture(false);
+    assert(!sends().length && equal(features(), ["factory-reset-start"]), "Backup failure allowed a reset or lost the starting backup");
+    assert(equal([...keyboard.lighting], originalLighting), "Backup failure left a temporary lighting selection active");
+
+    failFinalBackup = false;
+    events = [];
+    previousRecords = h.storage.records.length;
+    requestReset();
+    button(dialog(), "Reset keyboard").click();
     await until(() => h.app.view.archive.capturedBytes && !h.app.view.observation.queued && !h.app.view.busy);
-    assert(sends().length === 1 && h.storage.records.length === 1, "Wrong reset or backup count");
-    assert(h.storage.records[0].record.before.bytes.length === h.app.view.archive.capturedBytes, "Backup missing");
+    checkCapture(true);
+    assert(sends().length === 1 && equal(features(), ["factory-reset-start", "factory-reset"]), "Wrong reset or backup count");
+    assert(h.storage.records[0].record.feature === "factory-reset-start", "Retry lost the earlier backup");
+    const archive = h.storage.records.at(-1).record.before;
+    assert(archive.backend_id === "nia87" && archive.format_id === "byakko-configuration-v2" &&
+      archive.bytes.length === h.app.view.archive.capturedBytes,
+      "Complete native archive missing");
+    const contents = new TextDecoder().decode(Uint8Array.from(archive.bytes));
+    const configuration = JSON.parse(contents);
+    assert(configuration.version === 2 && equal(configuration.lighting_layers, layers),
+      "Complete backup did not preserve all 128 RGB triples from each of the three lighting layers");
+    assert(equal(configuration.picture, originalPicture), "Complete backup changed the original picture");
+    assert(equal(configuration.lighting.raw, originalLighting), "Complete backup changed original lighting bytes");
     assert(JSON.stringify(h.app.view.keymap.draft.fn["slot-012"]) === JSON.stringify(h.app.view.keyDefaults.fn["slot-012"]), "Stale Fn map after reset");
+    button(h.root, "Review / export JSON").click();
+    await until(() => h.root.querySelector('textarea[aria-label="Native archive JSON"]')?.closest("dialog").open);
+    assert(h.root.querySelector('textarea[aria-label="Native archive JSON"]').value === contents,
+      "Diagnostics did not export the exact complete backup");
   }, Device]),
   ["diagnostic controls capture and show exact archive JSON", async h => {
     button(h.root, "Diagnostics").click();

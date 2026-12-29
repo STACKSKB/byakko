@@ -132,6 +132,21 @@ pub struct ApplyFailure {
     pub recovery: Recovery,
 }
 
+/// A failed or verified lighting restoration occurs before the reset command.
+/// Only an uncertain reset submission can have changed the other features.
+pub fn reset_may_have_run(
+    result: &Result<crate::model::archive::NativeArchive, ApplyFailure>,
+) -> bool {
+    matches!(
+        result,
+        Ok(_)
+            | Err(ApplyFailure {
+                recovery: Recovery::Unverified,
+                ..
+            })
+    )
+}
+
 impl std::fmt::Display for ApplyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)

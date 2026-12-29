@@ -700,9 +700,7 @@ fn advance_reset_reads(operation: &mut BrowserOperation, device: &mut Device, co
     }
 }
 
-fn factory_reset_result(
-    operation: &BrowserOperation,
-) -> Result<byakko_core::model::archive::NativeArchive, ApplyFailure> {
+fn factory_reset_result(operation: &BrowserOperation) -> Result<NativeArchive, ApplyFailure> {
     let action = step(operation);
     assert_eq!(action["kind"], "complete");
     let complete: Completion = serde_json::from_value(action["completion"].clone()).unwrap();
@@ -713,38 +711,123 @@ fn factory_reset_result(
     result
 }
 
+fn reset_backup_archive(operation: &BrowserOperation, feature: &str) -> NativeArchive {
+    let backup = step(operation);
+    assert_eq!(backup["kind"], "backup");
+    assert_eq!(backup["record"]["feature"], feature);
+    assert_eq!(backup["record"]["generation"], 7);
+    assert_eq!(backup["record"]["operation"], 9);
+    serde_json::from_value(backup["record"]["before"].clone()).unwrap()
+}
+
+fn reset_lighting_report(operation: &BrowserOperation, expected: [u8; 8]) -> Vec<u8> {
+    let action = step(operation);
+    assert_eq!(action["kind"], "write");
+    assert_eq!(action["before_ms"], 0);
+    assert_eq!(action["after_ms"], 500);
+    let report: Vec<u8> = serde_json::from_value(action["report"].clone()).unwrap();
+    assert_eq!(report.len(), 64);
+    assert_eq!(report[..8], expected);
+    assert_eq!(
+        report[..9].iter().copied().fold(0_u8, u8::wrapping_add),
+        0xff
+    );
+    assert_eq!(report[9..], [0; 55]);
+    report
+}
+
+fn reset_selector(layer: u8) -> [u8; 8] {
+    [0x07, 13, 4, 4, layer << 4, 0, 200, 200]
+}
+
+fn drive_reset_selector(operation: &mut BrowserOperation, device: &mut Device, layer: u8) {
+    let report = reset_lighting_report(operation, reset_selector(layer));
+    device.write(&report);
+    advance(operation, json!({"Ok": null}));
+    assert_eq!(step(operation)["report"][0], 0x87);
+    advance_reset_reads(operation, device, 1);
+}
+
+fn drive_reset_layer(operation: &mut BrowserOperation, device: &mut Device, layer: u8) {
+    drive_reset_selector(operation, device, layer);
+    for page in 0..6 {
+        let action = step(operation);
+        assert_eq!(action["report"][0], 0x8c);
+        assert_eq!(action["report"][2], page);
+        advance_reset_reads(operation, device, 1);
+    }
+}
+
+fn drive_reset_restore(operation: &mut BrowserOperation, device: &mut Device, original: [u8; 8]) {
+    let report = reset_lighting_report(operation, original);
+    device.write(&report);
+    advance(operation, json!({"Ok": null}));
+    assert_eq!(step(operation)["report"][0], 0x87);
+    advance_reset_reads(operation, device, 1);
+}
+
+fn start_reset_layers(operation: &mut BrowserOperation, device: &mut Device) {
+    advance_reset_reads(operation, device, RESET_CAPTURE_EXCHANGES);
+    reset_backup_archive(operation, "factory-reset-start");
+    advance(operation, json!({"Ok": null}));
+}
+
+fn drive_to_full_reset_backup(operation: &mut BrowserOperation, device: &mut Device) {
+    start_reset_layers(operation, device);
+    drive_reset_layer(operation, device, 0);
+    drive_reset_layer(operation, device, 2);
+    drive_reset_restore(operation, device, reset_selector(1));
+    reset_backup_archive(operation, "factory-reset");
+}
+
 #[test]
-fn factory_reset_backs_up_raw_configuration_before_one_checksummed_setter_with_settle() {
+fn factory_reset_backs_up_all_raw_layers_restores_then_sends_one_checksummed_reset() {
     let mut device = Device::new();
     device.base[8] = [0xfa, 0xfb, 0xfc, 0xfd];
     device.function[0] = [0x81, 0x82, 0x83, 0x84];
     device.lighting[63] = 0xa5;
     device.picture[127] = [0x91, 0x92, 0x93];
     device.macro_bytes[255] = 0xab;
+    let original_lighting = device.lighting;
+    let layers = [
+        vec![[0x53, 0x00, 0x74]; 128],
+        device.picture.clone(),
+        vec![[0x00, 0x52, 0x14]; 128],
+    ];
     let mut operation = make_operation(CommandPayload::FactoryReset);
     advance_reset_reads(&mut operation, &mut device, RESET_CAPTURE_EXCHANGES);
 
-    let backup = step(&operation);
-    assert_eq!(backup["kind"], "backup");
-    assert_eq!(backup["record"]["feature"], "factory-reset");
-    assert_eq!(backup["record"]["generation"], 7);
-    assert_eq!(backup["record"]["operation"], 9);
+    let start = reset_backup_archive(&operation, "factory-reset-start");
+    assert_eq!(start.format_id, "byakko-configuration-v1");
+    let config = archive_adapter::decode(&start).unwrap();
+    assert_eq!(config.lighting.raw(), &original_lighting);
+    assert_eq!(config.picture, layers[1]);
+    assert!(device.writes.is_empty());
+    advance(&mut operation, json!({"Ok": null}));
+    device.picture = layers[0].clone();
+    drive_reset_layer(&mut operation, &mut device, 0);
+    device.picture = layers[2].clone();
+    drive_reset_layer(&mut operation, &mut device, 2);
+    drive_reset_restore(&mut operation, &mut device, reset_selector(1));
+    assert_eq!(device.lighting, original_lighting);
+    assert_eq!(device.writes.len(), 3);
+
+    let before = reset_backup_archive(&operation, "factory-reset");
+    assert_eq!(before.format_id, "byakko-configuration-v2");
     assert_eq!(
-        backup["record"]["target"],
+        step(&operation)["record"]["target"],
         json!({"action":"factory-reset"})
     );
-    let before = serde_json::from_value(backup["record"]["before"].clone()).unwrap();
-    let config = archive_adapter::decode(&before).unwrap();
-    assert_eq!(config.keymaps, device.snapshot());
-    assert_eq!(config.lighting.raw(), &device.lighting);
+    let (captured, all_layers) = configuration::decode_reset(&before.bytes).unwrap();
+    assert_eq!(captured, config);
+    assert_eq!(captured.keymaps, device.snapshot());
     assert_eq!(
-        config.settings.raw_reply(0x86).unwrap(),
+        captured.settings.raw_reply(0x86).unwrap(),
         &device.settings[3]
     );
-    assert_eq!(config.picture, device.picture);
-    assert_eq!(config.macros.len(), 50);
-    assert_eq!(config.macros[49], device.macro_bytes);
-
+    assert_eq!(captured.macros.len(), 50);
+    assert_eq!(captured.macros[49], device.macro_bytes);
+    assert_eq!(all_layers, layers);
     advance(&mut operation, json!({"Ok": null}));
     let mut report = [0; 64];
     report[0] = 0x02;
@@ -758,18 +841,25 @@ fn factory_reset_backs_up_raw_configuration_before_one_checksummed_setter_with_s
 }
 
 #[test]
-fn factory_reset_backup_failure_terminates_before_any_setter() {
-    let mut device = Device::new();
-    let mut operation = make_operation(CommandPayload::FactoryReset);
-    advance_reset_reads(&mut operation, &mut device, RESET_CAPTURE_EXCHANGES);
-    assert_eq!(step(&operation)["kind"], "backup");
-    advance(
-        &mut operation,
-        json!({"Err":{"message":"storage failed","setterAttempted":false}}),
-    );
-    let failure = factory_reset_result(&operation).unwrap_err();
-    assert_eq!(failure.recovery, Recovery::NotAttempted);
-    assert!(failure.message.contains("storage failed"));
+fn factory_reset_requires_both_backups_before_their_respective_writes() {
+    for full in [false, true] {
+        let mut device = Device::new();
+        let mut operation = make_operation(CommandPayload::FactoryReset);
+        if full {
+            drive_to_full_reset_backup(&mut operation, &mut device);
+        } else {
+            advance_reset_reads(&mut operation, &mut device, RESET_CAPTURE_EXCHANGES);
+            reset_backup_archive(&operation, "factory-reset-start");
+        }
+        advance(
+            &mut operation,
+            json!({"Err":{"message":"storage failed","setterAttempted":false}}),
+        );
+        let failure = factory_reset_result(&operation).unwrap_err();
+        assert_eq!(failure.recovery, Recovery::NotAttempted);
+        assert!(failure.message.contains("storage failed"));
+        assert_eq!(device.writes.len(), if full { 3 } else { 0 });
+    }
 }
 
 #[test]
@@ -780,8 +870,7 @@ fn factory_reset_send_failures_terminate_without_retry_and_preserve_attempt_evid
     ] {
         let mut device = Device::new();
         let mut operation = make_operation(CommandPayload::FactoryReset);
-        advance_reset_reads(&mut operation, &mut device, RESET_CAPTURE_EXCHANGES);
-        assert_eq!(step(&operation)["kind"], "backup");
+        drive_to_full_reset_backup(&mut operation, &mut device);
         advance(&mut operation, json!({"Ok": null}));
         let write = step(&operation);
         assert_eq!(write["kind"], "write");
@@ -822,5 +911,119 @@ fn factory_reset_capture_errors_terminate_without_backup_or_setter() {
         let failure = factory_reset_result(&operation).unwrap_err();
         assert_eq!(failure.recovery, Recovery::NotAttempted);
         assert_eq!(failure.message, message);
+    }
+}
+
+#[test]
+fn factory_reset_rejects_opaque_original_lighting_before_selecting_a_layer() {
+    let mut device = Device::new();
+    device.lighting[1] = 0xff;
+    let mut operation = make_operation(CommandPayload::FactoryReset);
+    advance_reset_reads(&mut operation, &mut device, RESET_CAPTURE_EXCHANGES);
+    let failure = factory_reset_result(&operation).unwrap_err();
+    assert_eq!(failure.recovery, Recovery::NotAttempted);
+    assert!(
+        failure
+            .message
+            .contains("Select a supported onboard effect")
+    );
+}
+
+#[test]
+fn factory_reset_captures_each_layer_when_the_original_effect_is_not_per_key() {
+    let mut device = Device::new();
+    device.lighting[..8].copy_from_slice(&[0x87, 1, 4, 4, 0, 12, 34, 56]);
+    let original_picture = device.picture.clone();
+    let mut operation = make_operation(CommandPayload::FactoryReset);
+    start_reset_layers(&mut operation, &mut device);
+    let layers = std::array::from_fn(|layer| vec![[layer as u8, 25, 50]; 128]);
+    for (layer, picture) in layers.iter().enumerate() {
+        device.picture = picture.clone();
+        drive_reset_layer(&mut operation, &mut device, layer as u8);
+    }
+    drive_reset_restore(&mut operation, &mut device, [0x07, 1, 4, 4, 0, 12, 34, 56]);
+
+    let archive = reset_backup_archive(&operation, "factory-reset");
+    let (configuration, captured) = configuration::decode_reset(&archive.bytes).unwrap();
+    assert_eq!(captured, layers);
+    assert_eq!(configuration.picture, original_picture);
+    assert_eq!(configuration.lighting.raw(), &device.lighting);
+}
+
+#[test]
+fn factory_reset_preselection_failure_restores_only_if_an_earlier_selector_was_attempted() {
+    for previous_selector in [false, true] {
+        let mut device = Device::new();
+        let mut operation = make_operation(CommandPayload::FactoryReset);
+        start_reset_layers(&mut operation, &mut device);
+        if previous_selector {
+            drive_reset_layer(&mut operation, &mut device, 0);
+        }
+        reset_lighting_report(
+            &operation,
+            reset_selector(if previous_selector { 2 } else { 0 }),
+        );
+        advance(
+            &mut operation,
+            json!({"Err":{"message":"receiver preselection failed","setterAttempted":false}}),
+        );
+        let expected = if previous_selector {
+            drive_reset_restore(&mut operation, &mut device, reset_selector(1));
+            Recovery::Verified
+        } else {
+            Recovery::NotAttempted
+        };
+        let failure = factory_reset_result(&operation).unwrap_err();
+        assert_eq!(failure.recovery, expected);
+        assert!(failure.message.contains("receiver preselection failed"));
+    }
+}
+
+#[test]
+fn factory_reset_wrong_selector_skips_picture_reads_and_restores_once() {
+    let mut device = Device::new();
+    let mut operation = make_operation(CommandPayload::FactoryReset);
+    start_reset_layers(&mut operation, &mut device);
+    reset_lighting_report(&operation, reset_selector(0));
+    advance(&mut operation, json!({"Ok": null}));
+    assert_eq!(step(&operation)["report"][0], 0x87);
+    advance_reset_reads(&mut operation, &mut device, 1); // The selector remained on layer 2.
+    drive_reset_restore(&mut operation, &mut device, reset_selector(1));
+    let failure = factory_reset_result(&operation).unwrap_err();
+    assert_eq!(failure.recovery, Recovery::Verified);
+    assert!(failure.message.contains("did not select lighting layer 1"));
+}
+
+#[test]
+fn factory_reset_picture_failure_clears_pending_pages_and_does_not_retry_failed_restoration() {
+    for fail_restore_write in [false, true] {
+        let mut device = Device::new();
+        let mut operation = make_operation(CommandPayload::FactoryReset);
+        start_reset_layers(&mut operation, &mut device);
+        drive_reset_selector(&mut operation, &mut device, 0);
+        assert_eq!(step(&operation)["report"][0], 0x8c);
+        advance_reset_reads(&mut operation, &mut device, 1);
+        assert_eq!(step(&operation)["report"][2], 1);
+        advance(&mut operation, json!({"Err":"picture reply failed"}));
+
+        reset_lighting_report(&operation, reset_selector(1));
+        if fail_restore_write {
+            advance(
+                &mut operation,
+                json!({"Err":{"message":"receiver closed","setterAttempted":false}}),
+            );
+        } else {
+            advance(&mut operation, json!({"Ok": null}));
+            assert_eq!(step(&operation)["report"][0], 0x87);
+            advance_reset_reads(&mut operation, &mut device, 1); // Still on layer 1.
+        }
+        let failure = factory_reset_result(&operation).unwrap_err();
+        assert_eq!(failure.recovery, Recovery::Failed);
+        assert!(failure.message.contains("picture reply failed"));
+        assert!(
+            failure
+                .message
+                .contains("Original lighting could not be restored and verified")
+        );
     }
 }

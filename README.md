@@ -63,9 +63,10 @@ backups, galleries and local macro names use the [normal-user data directory](do
 Save named key presets and per-key lighting looks locally. Restore one Fn
 assignment or stage the editable Fn defaults for review. **Diagnostics**
 offers a [factory reset](docs/nia87-parity.md#reset-scope-and-evidence)
-over USB and 2.4 GHz. It can erase onboard changes. A backup is required
-and captures only the active lighting picture. Whole-archive restore is
-unavailable in the UI.
+over USB and 2.4 GHz. It can erase onboard changes. Byakko temporarily
+switches effects to back up all three lighting layers, then verifies the
+original lighting before sending reset. Whole-archive restore is unavailable
+in the UI.
 
 ## Alpha limits
 

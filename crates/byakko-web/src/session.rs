@@ -316,7 +316,7 @@ impl BrowserSession {
                 let archive = capture
                     .captured()
                     .ok_or("Capture a diagnostic archive before exporting")?;
-                archive_adapter::decode(archive)?;
+                archive_adapter::validate_export(archive)?;
                 let document = std::str::from_utf8(&archive.bytes)
                     .map_err(|error| format!("Captured archive is not UTF-8: {error}"))?;
                 return Ok(ResultValue::note(
@@ -473,6 +473,7 @@ impl BrowserSession {
                 };
                 json!({
                     "capabilities": capture.capabilities(),
+                    "formatId": capture.captured().map_or(&capture.capabilities().format_id, |archive| &archive.format_id),
                     "status": status,
                     "capturedBytes": capture.captured().map(|archive| archive.bytes.len()),
                     "canCapture": can_read,
@@ -705,8 +706,18 @@ mod tests {
 
         let command = send(&mut browser, reset(generation))["command"].clone();
         assert_eq!(command["payload"], "FactoryReset");
+        let mut backup = archive_fixture();
+        let mut document: Value = serde_json::from_slice(&backup.bytes).unwrap();
+        document["version"] = json!(2);
+        document["lighting_layers"] = json!([
+            vec![[1u8; 3]; 128],
+            vec![[2u8; 3]; 128],
+            vec![[3u8; 3]; 128]
+        ]);
+        backup.format_id = byakko_protocol::nia87::configuration::RESET_FORMAT_ID.to_owned();
+        backup.bytes = serde_json::to_vec(&document).unwrap();
         let mut reply = json!({"generation": generation + 1, "operation":command["operation"],
-            "payload":{"FactoryReset":{"Ok":archive_fixture()}}});
+            "payload":{"FactoryReset":{"Ok":backup}}});
         let pending = browser.view();
         browser.accept(&reply.to_string());
         assert_eq!(browser.view(), pending);
@@ -714,6 +725,12 @@ mod tests {
         let accepted: Value = serde_json::from_str(&browser.accept(&reply.to_string())).unwrap();
         assert_eq!(accepted["outcome"]["kind"], "factoryResetSent");
         assert_eq!(accepted["view"]["archive"]["canExport"], true);
+        assert_eq!(accepted["view"]["archive"]["formatId"], backup.format_id);
+        let export = send(&mut browser, json!({"type":"exportArchive"}));
+        assert_eq!(
+            export["outcome"]["document"].as_str().unwrap().as_bytes(),
+            backup.bytes
+        );
         assert_eq!(accepted["view"]["keymap"]["canEdit"], false);
         assert_eq!(accepted["view"]["observation"]["queued"], true);
         let refreshed = send(&mut browser, json!({"type":"observeNext","nowMs":0}));
@@ -724,8 +741,13 @@ mod tests {
     }
 
     #[test]
-    fn reset_failure_only_keeps_verified_state_when_the_setter_was_not_attempted() {
-        for (recovery, retained) in [("NotAttempted", true), ("Unverified", false)] {
+    fn reset_failures_invalidate_only_the_affected_features() {
+        for (recovery, retained) in [
+            ("NotAttempted", true),
+            ("Verified", true),
+            ("Failed", true),
+            ("Unverified", false),
+        ] {
             let mut browser = BrowserSession::new().unwrap();
             let loaded = load_keymap(&mut browser);
             let generation = &loaded["view"]["connection"]["generation"];
@@ -739,7 +761,10 @@ mod tests {
             let result: Value = serde_json::from_str(&browser.accept(&reply.to_string())).unwrap();
             assert_eq!(result["outcome"]["kind"], "factoryResetFailed");
             assert_eq!(result["view"]["keymap"]["canEdit"], retained);
-            assert_eq!(result["view"]["archive"]["canFactoryReset"], retained);
+            assert_eq!(
+                result["view"]["archive"]["canFactoryReset"],
+                retained && recovery != "Failed"
+            );
             assert_eq!(result["view"]["observation"]["queued"], false);
             assert!(result["command"].is_null());
         }

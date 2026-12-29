@@ -35,8 +35,13 @@ export function createRuntime({ codec, hid, storage, now, wait, prepareHost, win
     else if (response.outcome?.kind === "factoryResetFailed") {
       const failure = response.outcome.detail;
       noticeError = true;
-      notice = failure.recovery === "NotAttempted" ? `Reset was not sent. ${failure.message}`
-        : `Reset status unknown. Read or reconnect before editing. ${failure.message}`;
+      const status = {
+        NotAttempted: "Reset was not sent.",
+        Verified: "Reset was not sent. Original lighting restored.",
+        Failed: "Reset was not sent. Read Lighting to check the current effect.",
+        Unverified: "Reset status unknown. Read or reconnect before editing."
+      };
+      notice = `${status[failure.recovery]} ${failure.message}`;
     }
     else if (response.outcome?.kind === "archiveCaptureFailed") {
       noticeError = true;

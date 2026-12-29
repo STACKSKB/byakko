@@ -12,7 +12,8 @@ export class TestDevice extends EventTarget {
   base = new Uint8Array(512);
   fn = new Uint8Array(512);
   lighting = new Uint8Array(64);
-  pictures = Array.from({ length: 3 }, (_, layer) => new Uint8Array(384).fill(20 + layer));
+  pictures = Array.from({ length: 3 }, (_, layer) =>
+    Uint8Array.from({ length: 384 }, (_, byte) => (20 + 31 * layer + byte) % 256));
   macros = Array.from({ length: 50 }, () => new Uint8Array(256));
   settings = [0x91, 0x97, 0x92, 0x86].map(opcode => {
     const reply = new Uint8Array(64);
@@ -178,10 +179,12 @@ export class ReceiverDevice extends TestDevice {
 
 export class TestStore {
   records = [];
+  beforeSave = null;
   #gallery = new Map();
   #nextGalleryId = 1;
   constructor(log = []) { this.log = log; }
   async save(record, device) {
+    await this.beforeSave?.(record);
     this.log.push({ kind: "backup", feature: record.feature });
     this.records.push(structuredClone({ record, vendorId: device.vendorId, productId: device.productId }));
   }

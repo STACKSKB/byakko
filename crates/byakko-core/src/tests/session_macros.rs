@@ -697,6 +697,7 @@ fn recording_is_exclusive_local_activity_and_stale_results_do_not_edit_it() {
         .with_archive(crate::model::archive::ArchiveCapabilities {
             backend_id: "test".into(),
             format_id: "native".into(),
+            reset_format_id: None,
             max_bytes: 4,
         })
         .unwrap();

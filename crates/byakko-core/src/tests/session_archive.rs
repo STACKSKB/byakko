@@ -8,6 +8,7 @@ fn configured() -> Session {
         .with_archive(ArchiveCapabilities {
             backend_id: "test".into(),
             format_id: "native".into(),
+            reset_format_id: None,
             max_bytes: 4,
         })
         .unwrap()

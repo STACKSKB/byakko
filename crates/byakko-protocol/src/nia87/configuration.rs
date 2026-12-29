@@ -5,7 +5,8 @@
 //! `keymaps` uses the device `Snapshot` shape (two 128-entry arrays of four
 //! bytes); `macros` contains all 50 slots as 256-byte arrays, including
 //! unrecognized bytes; `lighting` is `{ "raw": [64 bytes] }`; `picture` is
-//! 128 RGB triples; and `settings` contains four 64-byte raw replies.
+//! 128 RGB triples. Version 2 adds all three selector-specific pictures
+//! for factory reset. The original picture and global selector stay intact.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +18,9 @@ use super::settings::Settings;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub const ARCHIVE_FORMAT_ID: &str = "byakko-configuration-v1";
+pub const RESET_FORMAT_ID: &str = "byakko-configuration-v2";
+pub type LightingLayers = [Vec<[u8; 3]>; 3];
+const RESET_VERSION: u32 = 2;
 const FORMAT: &str = "byakko-configuration";
 const VERSION: u32 = 1;
 const BOARD_ID: &str = "nia87";
@@ -53,6 +57,8 @@ struct Archive {
     macros: Vec<Vec<u8>>,
     lighting: Lighting,
     picture: Vec<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lighting_layers: Option<LightingLayers>,
     settings: Settings,
 }
 
@@ -96,10 +102,40 @@ pub fn validate(config: &Configuration) -> Result<()> {
 
 /// Encode the full raw configuration as a versioned JSON archive.
 pub fn encode(config: &Configuration) -> Result<Vec<u8>> {
+    encode_archive(config, None)
+}
+
+fn validate_layers(config: &Configuration, layers: &LightingLayers) -> Result<()> {
+    if layers.iter().any(|layer| layer.len() != PICTURE_LEN) {
+        return Err("each of the three lighting layers must have 128 RGB triples".into());
+    }
+    if let [13, index] = config.lighting.picture_context()
+        && layers.get(usize::from(index)) != Some(&config.picture)
+    {
+        return Err("saved lighting layer differs from the selected picture".into());
+    }
+    Ok(())
+}
+
+pub(super) fn encode_reset(config: &Configuration, layers: LightingLayers) -> Result<Vec<u8>> {
+    encode_archive(config, Some(layers))
+}
+
+fn encode_archive(
+    config: &Configuration,
+    lighting_layers: Option<LightingLayers>,
+) -> Result<Vec<u8>> {
     validate(config)?;
+    if let Some(layers) = &lighting_layers {
+        validate_layers(config, layers)?;
+    }
     let archive = Archive {
         format: FORMAT.into(),
-        version: VERSION,
+        version: if lighting_layers.is_some() {
+            RESET_VERSION
+        } else {
+            VERSION
+        },
         board_id: BOARD_ID.into(),
         firmware: FIRMWARE,
         profile: PROFILE,
@@ -107,6 +143,7 @@ pub fn encode(config: &Configuration) -> Result<Vec<u8>> {
         macros: config.macros.clone(),
         lighting: config.lighting.clone(),
         picture: config.picture.clone(),
+        lighting_layers,
         settings: config.settings.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&archive)?;
@@ -118,12 +155,28 @@ pub fn encode(config: &Configuration) -> Result<Vec<u8>> {
 
 /// Decode a bounded archive without touching a keyboard.
 pub fn decode(bytes: &[u8]) -> Result<Configuration> {
+    let (config, layers) = decode_archive(bytes, VERSION)?;
+    if layers.is_some() {
+        return Err("single-picture configuration cannot contain additional layers".into());
+    }
+    Ok(config)
+}
+
+/// Keep multi-layer backups out of the single-picture restore path.
+pub fn decode_reset(bytes: &[u8]) -> Result<(Configuration, LightingLayers)> {
+    let (config, layers) = decode_archive(bytes, RESET_VERSION)?;
+    let layers = layers.ok_or("factory reset backup needs all three lighting layers")?;
+    validate_layers(&config, &layers)?;
+    Ok((config, layers))
+}
+
+fn decode_archive(bytes: &[u8], version: u32) -> Result<(Configuration, Option<LightingLayers>)> {
     if bytes.len() > MAX_ARCHIVE_BYTES as usize {
         return Err("configuration archive is too large".into());
     }
     let archive: Archive = serde_json::from_slice(bytes)?;
     if archive.format != FORMAT
-        || archive.version != VERSION
+        || archive.version != version
         || archive.board_id != BOARD_ID
         || archive.firmware != FIRMWARE
         || archive.profile != PROFILE
@@ -138,7 +191,7 @@ pub fn decode(bytes: &[u8]) -> Result<Configuration> {
         settings: archive.settings,
     };
     validate(&config)?;
-    Ok(config)
+    Ok((config, archive.lighting_layers))
 }
 
 #[cfg(test)]

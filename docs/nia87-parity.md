@@ -72,11 +72,13 @@ and unknown assignments. Protected positions remain unchanged.
 
 **Diagnostics** → **Factory reset** → **Reset keyboard** can erase onboard
 changes. Finish edits and previews first. Use only a keyboard you can afford
-to reset. Byakko reads the selected keyboard and commits a private local
-backup before sending the command. The backup contains both maps, settings,
-lighting, the active picture and all 50 macro slots. It omits other pictures.
-A failed capture or backup blocks the send. After submission, keep the keyboard
-connected. The UI can export the pre-reset capture after an accepted send.
+to reset. Keep it connected throughout. Byakko first saves both maps, settings,
+global lighting, the current picture and all 50 macro slots locally. Lighting
+then changes temporarily while Byakko selects and reads the remaining per-key
+layers. Each read checks the active layer first. Byakko restores and verifies
+the original global lighting and saves a second backup that includes all
+three layers. A failed capture, restoration check or backup blocks the reset.
+After an accepted send, **Save captured file** exports the complete backup.
 There is no full restore button. Local galleries are separate.
 
 To reproduce the command check without a keyboard, instantiate the selected
@@ -96,11 +98,12 @@ read or reconnect before editing. Byakko never retries the reset automatically.
 | WebHID USB and receiver | Device-bound feature queue, simulated Follow, stop and error handling. The receiver validates the paired board and relays both length and payload. | Physical receiver capture and recovery, browser audio permissions, notification delivery on the receiver. No WebHID Bluetooth path. |
 | Linux | Native build, demo and simulated operations | Actual access, notifications, input, audio, keyboard saves and playback. Native screen capture requires X11. Wayland capture is unsupported. |
 
-The factory reset command and Fn defaults require physical qualification.
-Start with local gallery round trips and cancelled reset. On a disposable
-test board, separately confirm reset, inspect both maps, settings, macro
-slots and lighting, then reconnect and read again. Check USB and the receiver
-separately. No Bluetooth reset command has been established.
+Windows USB checks covered Fn defaults and a confirmed factory reset.
+The exported backup matched separate reads of all three layers. After
+developer-assisted restoration, fresh reads matched both keymaps, settings,
+macro slots, global lighting and each layer. This check did not include a
+power cycle. The receiver still needs a separate physical reset test on a
+test board. No Bluetooth reset command has been established.
 
 For a coordinated hardware check, save a diagnostic capture, record the
 current effect and choose a single connection. Try Screen Follow with solid

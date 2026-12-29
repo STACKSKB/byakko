@@ -25,11 +25,14 @@ to the OS user. A second window must reload after a conflicting edit. The
 browser keeps separate galleries and backups in IndexedDB for the current
 site and browser profile. Clearing site data removes those copies.
 
-Factory reset requires a successful backup first. The desktop writes
-`backups/before-factory-reset-<stamp>.json`. The web client commits a
-`factory-reset` record under **Backups**. These files can contain personal
-key assignments and recorded macros. Keep them private. Only the selected
-lighting picture is captured. See [reset scope](nia87-parity.md#reset-scope-and-evidence).
+Factory reset saves two private backups. Before switching lighting layers,
+the desktop writes `backups/before-reset-selection-<stamp>.json` with the
+ordinary diagnostic capture. After verifying the original effect, it writes
+`backups/before-factory-reset-<stamp>.json` with all three lighting layers.
+The web client commits the corresponding `factory-reset-start` and
+`factory-reset` records under **Backups**. These can contain personal
+key assignments and recorded macros. Keep them private.
+See [reset scope](nia87-parity.md#reset-scope-and-evidence).
 
 ## Diagnostics
 

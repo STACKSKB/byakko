@@ -38,6 +38,7 @@ pub fn compare_archives(
             let caps = byakko_core::model::archive::ArchiveCapabilities {
                 backend_id: "memory".into(),
                 format_id: "memory-demo-v1".into(),
+                reset_format_id: None,
                 max_bytes: 1024 * 1024,
             };
             validation::archive::validate_archive(&caps, before)?;

@@ -10,6 +10,7 @@ pub fn capabilities() -> ArchiveCapabilities {
     ArchiveCapabilities {
         backend_id: BACKEND_ID.into(),
         format_id: configuration::ARCHIVE_FORMAT_ID.into(),
+        reset_format_id: Some(configuration::RESET_FORMAT_ID.into()),
         max_bytes: configuration::MAX_ARCHIVE_BYTES,
     }
 }
@@ -21,6 +22,16 @@ pub fn encode(config: &Configuration) -> Result<NativeArchive, String> {
         format_id: configuration::ARCHIVE_FORMAT_ID.into(),
         bytes,
     })
+}
+
+/// Export both forms without feeding selector-specific backups to v1 restore.
+pub fn validate_export(archive: &NativeArchive) -> Result<(), String> {
+    if archive.backend_id == BACKEND_ID && archive.format_id == configuration::RESET_FORMAT_ID {
+        return configuration::decode_reset(&archive.bytes)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+    }
+    decode(archive).map(|_| ())
 }
 
 pub fn decode(archive: &NativeArchive) -> Result<Configuration, String> {

@@ -271,8 +271,7 @@ impl Access {
             ));
         }
         let result = configuration::factory_reset(self.selection(), backup_dir);
-        if !matches!(&result, Err(error) if error.recovery == byakko_core::contract::Recovery::NotAttempted)
-        {
+        if byakko_core::contract::reset_may_have_run(&result) {
             self.identity.invalidate();
         }
         result

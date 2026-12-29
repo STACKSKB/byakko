@@ -203,7 +203,7 @@ pub fn view<'a>(input: View<'a>) -> Element<'a, Message> {
     } else if input.confirm_reset {
         (
             "Factory reset this Nia87?",
-            "This can erase key assignments, macros, lighting and settings. Byakko saves a local backup first, including only the active lighting picture. There is no automatic restore. Local galleries stay intact. Keep the keyboard connected.",
+            "This can erase assignments, macros, lighting and settings. Byakko temporarily switches effects to back up all three lighting layers before resetting. Local galleries stay intact. There is no automatic restore. Keep the keyboard connected.",
             Message::CancelFactoryReset,
             Message::ConfirmFactoryReset,
             "Reset keyboard",
@@ -531,7 +531,7 @@ fn workspace<'a>(input: View<'a>, wide: bool, size: iced::Size) -> Element<'a, M
                         let explanation = if input.bluetooth {
                             "Connect with USB or 2.4 GHz to reset."
                         } else if input.can_reset {
-                            "Erases onboard changes. A local backup is saved first."
+                            "Saves a backup with all three lighting layers, then resets the keyboard."
                         } else {
                             "Read the keyboard and finish pending edits or previews first."
                         };

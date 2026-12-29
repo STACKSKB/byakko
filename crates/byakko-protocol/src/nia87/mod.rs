@@ -19,5 +19,6 @@ pub mod picture_adapter;
 pub mod protocol;
 pub mod receiver;
 pub mod recovery_keymaps;
+pub mod reset_backup;
 pub mod settings;
 pub mod settings_adapter;
