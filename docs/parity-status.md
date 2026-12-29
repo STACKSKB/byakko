@@ -1,5 +1,8 @@
 # Configurator acceptance ledger
 
+See the [selected Nia87 driver comparison](nia87-parity.md) for current
+controls, transport differences and checks that still require a keyboard.
+
 Bounded Linux read-only checks cover keymap, lighting, settings,
 selector-bound colors, a macro slot and a complete archive. These checks do not
 close physical writes, GUI, persistence or recovery. See

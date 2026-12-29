@@ -1,5 +1,9 @@
 # Nia87 configurator feature inventory
 
+For the controls reachable on the selected Nia87, see the
+[driver comparison](nia87-parity.md). The shared encoder inventory below also
+contains options for other models.
+
 Static research source: `Research/extracted/nia-app/resources/app/dist/static/js/main_ccea61a6.js`.
 The offsets below are byte offsets in that minified bundle. No device was connected and no
 configurator UI was used. These notes describe the observed contract in original wording; they

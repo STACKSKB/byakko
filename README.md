@@ -9,6 +9,7 @@ service is needed.
 progress, and recovery from every failed write is not guaranteed. The current
 application is on [`master`](https://github.com/STACKSKB/byakko/tree/master).
 See the [v0.0.5 alpha release notes](docs/release-notes-v0.0.5.md) for package and launch instructions.
+For changes since that build, see the [Nia87 driver comparison](docs/nia87-parity.md).
 
 ## What it does
 

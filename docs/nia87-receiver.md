@@ -102,7 +102,7 @@ See [pre-alpha support](pre-alpha-support.md), the
 [acceptance ledger](parity-status.md), and the
 [browser transport notes](webhid-browser.md) for the wider product limits.
 
-## Native Screen Follow and Music Follow
+## Screen Follow and Music Follow
 
 Select the 2.4 GHz receiver and start either mode from Lighting. The native
 app uses the same backup, verified mode change and verified restoration on
@@ -111,6 +111,10 @@ for screen or `FE 10` for music), waits 10 ms, then sends the frame through
 the selected keyboard relay. Screen uses the checksummed RGB header. Music
 packs two bands per byte, low nibble first, without a checksum. The length
 command and frame both use the existing relay status and selection sequence.
+
+The WebHID client also sends each pair on the selected receiver queue.
+Simulated tests cover both music modes, screen color, failure of the length
+command and checked restoration. Physical browser use remains unverified.
 
 With the USB cable disconnected, the Windows desktop controller and native
 samplers streamed each mode for eight seconds through the receiver. The LEDs
