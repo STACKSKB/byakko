@@ -98,12 +98,16 @@ read or reconnect before editing. Byakko never retries the reset automatically.
 | WebHID USB and receiver | Device-bound feature queue, simulated Follow, stop and error handling. The receiver validates the paired board and relays both length and payload. | Physical receiver capture and recovery, browser audio permissions, notification delivery on the receiver. No WebHID Bluetooth path. |
 | Linux | Native build, demo and simulated operations | Actual access, notifications, input, audio, keyboard saves and playback. Native screen capture requires X11. Wayland capture is unsupported. |
 
-Windows USB checks covered Fn defaults and a confirmed factory reset.
-The exported backup matched separate reads of all three layers. After
-developer-assisted restoration, fresh reads matched both keymaps, settings,
-macro slots, global lighting and each layer. This check did not include a
-power cycle. The receiver still needs a separate physical reset test on a
-test board. No Bluetooth reset command has been established.
+Windows checks covered Fn defaults over USB and factory reset over both
+USB and the 2.4 GHz receiver. Both automatic backups matched separate reads
+of all three layers. After developer-assisted restoration, fresh reads matched
+both keymaps, settings, macro slots, global lighting and each layer. These
+checks did not include a power cycle.
+
+On the receiver, the first automatic refresh failed even though the keyboard
+had reset. A later **Read / reconnect** succeeded. If this happens, use that
+control to check the keyboard before editing. Do not repeat the reset to
+refresh the display. No Bluetooth reset command has been established.
 
 For a coordinated hardware check, save a diagnostic capture, record the
 current effect and choose a single connection. Try Screen Follow with solid
