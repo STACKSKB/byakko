@@ -664,6 +664,7 @@ impl App {
         match message {
             files::Message::MacroPath(path) => self.files.form.macro_path = path,
             files::Message::PicturePath(path) => self.files.form.picture_path = path,
+            files::Message::PresetPath(path) => self.files.form.preset_path = path,
             files::Message::ArchivePath(path) => self.files.form.archive_path = path,
             files::Message::Name(name) => {
                 if let Some(editor) = self.session.macros() {

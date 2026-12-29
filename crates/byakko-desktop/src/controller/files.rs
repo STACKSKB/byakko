@@ -18,6 +18,7 @@ pub struct Ticket {
 
 #[derive(Clone, Debug)]
 pub enum Value {
+    Keys(byakko_core::editor::keymap_presets::KeyPreset),
     Picture { colors: Colors, context: Vec<u8> },
     Imported(Document),
     Labels(Option<BTreeMap<String, String>>),
@@ -127,6 +128,15 @@ impl Files {
         }
         let slot = session.macros().map(|editor| editor.slot().to_owned());
         let work: Box<dyn FnOnce() -> Result<Value, String> + Send> = match operation {
+            Operation::ImportKeys => {
+                let path = path(&self.form.preset_path)?;
+                Box::new(move || storage::load_json(&path, 64 * 1024).map(Value::Keys))
+            }
+            Operation::ExportKeys => {
+                let path = path(&self.form.preset_path)?;
+                let preset = session.key_preset()?;
+                Box::new(move || storage::save_new_json(&path, &preset).map(|()| Value::Exported))
+            }
             Operation::ImportPicture | Operation::ExportPicture => {
                 let editor = session
                     .picture()
@@ -260,7 +270,7 @@ impl Files {
         }
         if matches!(
             completion.ticket.operation,
-            Operation::ImportMacro | Operation::ImportPicture
+            Operation::ImportMacro | Operation::ImportPicture | Operation::ImportKeys
         ) && completion.ticket.connection != *session.connection()
         {
             return Some(Err(
@@ -268,6 +278,13 @@ impl Files {
             ));
         }
         let result = completion.result.and_then(|value| match (completion.ticket.operation, value) {
+            (Operation::ImportKeys, Value::Keys(preset)) => {
+                session.stage_key_preset(preset)?;
+                Ok(Accepted::Finished(if session.keymap().dirty() {
+                    "Review the preset before saving assignments.".into()
+                } else { "Assignments already match this preset.".into() }))
+            }
+            (Operation::ExportKeys, Value::Exported) => Ok(Accepted::Finished("Saved key preset to a new file.".into())),
             (Operation::ImportPicture, Value::Picture { colors, context }) => {
                 if session.picture().and_then(|editor| editor.baseline()).is_none_or(|b| b.context_revision != context) {
                     return Err("Layer changed during PNG import. Load the selected layer and try again.".into());

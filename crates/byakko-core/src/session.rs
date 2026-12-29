@@ -7,7 +7,7 @@ use crate::{
     editor::{
         Editor, Status,
         keymap::KeymapRules,
-        keymap_presets::{self, TypingPreset},
+        keymap_presets::{self, KeyPreset, TypingPreset},
         lighting::LightingRules,
         macros::MacroRules,
         picture::PictureRules,
@@ -537,6 +537,26 @@ impl Session {
         }
         let changes = keymap_presets::plan(self.descriptor(), layer, preset)?;
         self.keymap.edit_batch(changes)
+    }
+    pub fn key_preset(&self) -> Result<KeyPreset, String> {
+        if self.keymap.status() != &Status::Ready {
+            return Err("Read the keymap first".into());
+        }
+        KeyPreset::capture(
+            self.descriptor(),
+            self.keymap.draft().ok_or("Read the keymap first")?,
+        )
+    }
+    pub fn stage_key_preset(&mut self, preset: KeyPreset) -> Result<(), String> {
+        self.editable_activity(&Feature::Keymap)?;
+        if self.keymap.dirty() || self.keymap.submitted().is_some() {
+            return Err("Save or revert your assignments before loading a preset".into());
+        }
+        let edits = preset.plan(
+            self.descriptor(),
+            self.keymap.draft().ok_or("Read the keymap first")?,
+        )?;
+        self.keymap.edit_batch(edits)
     }
     pub fn revert(&mut self) -> Result<(), String> {
         self.idle()?;

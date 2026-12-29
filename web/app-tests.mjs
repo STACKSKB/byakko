@@ -401,6 +401,23 @@ const tests = [
       JSON.stringify(h.app.view.keymap.draft.base).includes('"Shortcut"'), "Shortcut did not stage in keymap draft");
     assert(!h.device.calls.some(call => call.kind === "send" && call.report[0] === 0x13), "Staging wrote to the keyboard");
   }],
+  ["local key preset stages both layers for review without writing", async h => {
+    button(h.root, "Keymap").click();
+    button(h.root, "Presets").click();
+    const preset = (await h.app.intent({type:"exportKeyPreset"})).outcome.document;
+    assert(!preset.assignments.some(edit => edit.key === "slot-059"), "Preset exposed reserved Fn key");
+    for (const layer of ["base","fn"]) {
+      preset.assignments.find(edit => edit.key === "slot-009" && edit.layer === layer).action = {Key:104};
+    }
+    const input = fieldControl(h.root, "Stage key preset");
+    const data = new DataTransfer();
+    data.items.add(new File([JSON.stringify(preset)], "keys.json"));
+    input.files = data.files;
+    input.dispatchEvent(new Event("change", {bubbles:true}));
+    await until(() => h.app.view.keymap.dirty);
+    assert(["base","fn"].every(layer => h.app.view.keymap.draft[layer]["slot-009"].Key === 104), "Missing staged F13");
+    assert(!h.device.calls.some(call => call.kind === "send" && call.report[0] === 0x13), "Import wrote before Save");
+  }],
   ["typing preset stages Base letter keys before saving", async h => {
     button(h.root, "Keymap").click();
     button(h.root, "Presets").click();

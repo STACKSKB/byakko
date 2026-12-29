@@ -246,6 +246,17 @@ impl BrowserSession {
                 self.session.edit(change)?;
                 return Ok(ResultValue::done());
             }
+            "exportKeyPreset" => {
+                let document = self.session.key_preset()?;
+                return Ok(ResultValue::note(
+                    json!({"kind":"keyPresetExported","document":document}),
+                ));
+            }
+            "stageKeyPreset" => {
+                self.session
+                    .stage_key_preset(parse_field(intent, "document")?)?;
+                return Ok(ResultValue::done());
+            }
             "stageTypingPreset" => {
                 let preset = match required_str(intent, "preset")? {
                     "Colemak" => TypingPreset::Colemak,
@@ -679,6 +690,43 @@ mod tests {
         });
         let result: Value = serde_json::from_str(&browser.accept(&completion.to_string())).unwrap();
         assert_eq!(result["outcome"]["kind"], "ignored");
+    }
+
+    #[test]
+    fn preset_import_is_atomic_and_cannot_program_reserved_or_opaque_bindings() {
+        let mut browser = BrowserSession::new().unwrap();
+        load_keymap(&mut browser);
+        let result = send(&mut browser, json!({"type":"exportKeyPreset"}));
+        let mut preset = result["outcome"]["document"].clone();
+        assert_eq!(preset["format"], "byakko-key-preset-v1");
+        assert!(preset.get("revision").is_none());
+        let edits = preset["assignments"].as_array_mut().unwrap();
+        edits[0]["action"] = json!({"Key":5});
+        let before = browser.view();
+        for invalid in [
+            json!({"layer":"base","key":"slot-059","action":{"Key":6}}),
+            json!({"layer":"fn","key":"slot-009","action":{"Opaque":{"backend_id":"nia87","data":[0,0,6,0],"label":"B"}}}),
+            json!({"layer":"base","key":"slot-009","action":{"Macro":{"slot":1,"mode":1}}}),
+        ] {
+            let mut document = preset.clone();
+            document["assignments"] = json!([preset["assignments"][0], invalid]);
+            assert_eq!(
+                send(
+                    &mut browser,
+                    json!({"type":"stageKeyPreset","document":document})
+                )["ok"],
+                false
+            );
+            assert_eq!(browser.view(), before);
+        }
+        let stage = json!({"type":"stageKeyPreset","document":preset});
+        let result = send(&mut browser, stage.clone());
+        assert_eq!(result["ok"], true);
+        assert!(result["command"].is_null());
+        assert_eq!(result["view"]["keymap"]["dirty"], true);
+        let staged = browser.view();
+        assert_eq!(send(&mut browser, stage)["ok"], false);
+        assert_eq!(browser.view(), staged);
     }
 
     #[test]

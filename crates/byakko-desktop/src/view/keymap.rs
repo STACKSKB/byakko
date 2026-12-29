@@ -117,8 +117,27 @@ pub fn view<'a>(
                 ]
                 .spacing(style.spacing.s),
                 button("Stage typing preset").on_press_maybe(
-                    editable.then_some(Message::Keys(keymap::Message::StagePreset)),
+                    (editable && form.layer == "base")
+                        .then_some(Message::Keys(keymap::Message::StagePreset)),
                 ),
+                text("Local key preset · Base and Fn"),
+                text("Keeps macro bindings, reserved keys and unknown assignments unchanged."),
+                crate::widget::controls::text_input("Key preset JSON path", &names.preset_path)
+                    .on_input_maybe(
+                        idle.then_some(|path| Message::Files(files::Message::PresetPath(path)))
+                    ),
+                row![
+                    button("Stage file").on_press_maybe(
+                        (idle && editable && !editor.dirty()).then_some(Message::Files(
+                            files::Message::Begin(files::Operation::ImportKeys)
+                        ))
+                    ),
+                    button("Save new preset").on_press_maybe((idle && editable).then_some(
+                        Message::Files(files::Message::Begin(files::Operation::ExportKeys))
+                    )),
+                ]
+                .spacing(style.spacing.s)
+                .wrap(),
             ]
             .spacing(style.spacing.s),
         );

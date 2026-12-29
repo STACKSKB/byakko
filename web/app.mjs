@@ -29,7 +29,7 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
   });
   let tab = "keymap", renderedTarget = null, layer = runtime.view.descriptor.layers[0]?.id, key = runtime.view.descriptor.keys[0]?.id;
   const recorder = createRecorder({doc, win, runtime, now, redraw: render});
-  const keymap = createKeymapForm({doc, runtime, redraw: render});
+  const keymap = createKeymapForm({doc, win, runtime, redraw: render});
   const settings = createSettingsForm({doc, runtime});
   const discard = createDiscardDialog({doc, win});
   const macros = createMacroForm({doc, win, runtime, storage, recorder, redraw: render, navigate, confirmDiscard: discard.confirm});

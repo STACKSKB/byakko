@@ -2,6 +2,8 @@
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
+    ImportKeys,
+    ExportKeys,
     ImportMacro,
     ExportMacro,
     ImportPicture,
@@ -52,6 +54,7 @@ pub enum Message {
     Toggle,
     MacroPath(String),
     PicturePath(String),
+    PresetPath(String),
     ArchivePath(String),
     Name(String),
     Begin(Operation),
@@ -63,6 +66,7 @@ pub struct Form {
     pub expanded: bool,
     pub macro_path: String,
     pub picture_path: String,
+    pub preset_path: String,
     pub archive_path: String,
     pub saved_capture: Option<std::path::PathBuf>,
     pub saved_report: Option<std::path::PathBuf>,

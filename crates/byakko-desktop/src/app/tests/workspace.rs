@@ -330,6 +330,43 @@ fn frame(app: &App, width: u32, height: u32, name: &str) -> BTreeMap<String, Rec
 }
 
 #[test]
+fn saved_key_preset_stages_only_editable_assignments_for_review() {
+    use super::notifications::{click_text, rendered_text};
+    let mut app = fixture();
+    let path = std::env::temp_dir().join(format!("byakko-keys-{}.json", fastrand::u64(..)));
+    let _ = app.update(Message::Keys(keymap::Message::Pane(
+        keymap::Pane::TypingPreset,
+    )));
+    let _ = app.update(Message::Files(files::Message::PresetPath(
+        path.display().to_string(),
+    )));
+    let _ = app.update(Message::Keys(keymap::Message::StagePreset));
+    let desired = app.session.keymap().draft().cloned();
+    assert!(app.session.keymap().dirty());
+    assert!(click_text(&app, "Stage file").is_empty());
+    assert!(
+        rendered_text(&app)
+            .iter()
+            .any(|text| text == "Save new preset")
+    );
+    let result = app.file_job(files::Operation::ExportKeys).unwrap().run();
+    let _ = app.update(Message::FileComplete(result));
+    assert!(path.exists(), "{}", app.notice);
+    let _ = app.update(Message::Revert);
+    assert!(matches!(
+        click_text(&app, "Stage file").as_slice(),
+        [Message::Files(files::Message::Begin(
+            files::Operation::ImportKeys
+        ))]
+    ));
+    let result = app.file_job(files::Operation::ImportKeys).unwrap().run();
+    let _ = app.update(Message::FileComplete(result));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(app.session.keymap().draft(), desired.as_ref());
+    assert!(!app.session.busy());
+}
+
+#[test]
 fn picture_png_round_trip_is_a_local_preview_and_never_overwrites() {
     use super::notifications::rendered_text;
     let mut app = fixture();

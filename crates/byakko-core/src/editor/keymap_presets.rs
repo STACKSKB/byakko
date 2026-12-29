@@ -1,9 +1,96 @@
-//! US layout presets resolved from immutable physical positions, never current bindings.
+//! Built-in typing layouts and local presets of editable key assignments.
 use crate::{
-    model::keymap::{Action, Change, Descriptor},
+    model::keymap::{Action, Bindings, Change, Descriptor},
     validation::keymap::{validate_changes, validate_edit},
 };
 use std::fmt;
+
+/// A sparse assignment list. No raw matrix, device revision or macro contents.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyPreset {
+    format: String,
+    backend: String,
+    assignments: Vec<Change>,
+}
+
+const FORMAT: &str = "byakko-key-preset-v1";
+
+impl KeyPreset {
+    pub(crate) fn capture(descriptor: &Descriptor, draft: &Bindings) -> Result<Self, String> {
+        let mut assignments = Vec::new();
+        for (layer, bindings) in draft {
+            for key in descriptor
+                .keys
+                .iter()
+                .filter(|key| key.visible && descriptor.key_is_writable(layer, &key.id))
+            {
+                let action = bindings.get(&key.id).ok_or("Incomplete keymap")?;
+                if matches!(action, Action::Opaque { .. } | Action::Macro { .. }) {
+                    continue;
+                }
+                let change = Change {
+                    layer: layer.clone(),
+                    key: key.id.clone(),
+                    action: action.clone(),
+                };
+                // An older firmware assignment may be readable without being
+                // an advertised choice. Do not turn it into a portable edit.
+                if validate_edit(descriptor, &change).is_ok() {
+                    assignments.push(change);
+                }
+            }
+        }
+        if assignments.is_empty() {
+            return Err("No editable assignments to save".into());
+        }
+        Ok(Self {
+            format: FORMAT.into(),
+            backend: descriptor.backend_id.clone(),
+            assignments,
+        })
+    }
+
+    pub(crate) fn plan(
+        self,
+        descriptor: &Descriptor,
+        draft: &Bindings,
+    ) -> Result<Vec<Change>, String> {
+        if self.format != FORMAT
+            || self.backend != descriptor.backend_id
+            || self.assignments.is_empty()
+        {
+            return Err("Choose a key preset saved for this keyboard".into());
+        }
+        validate_changes(descriptor, &self.assignments)?;
+        let mut edits = Vec::new();
+        for change in self.assignments {
+            if !descriptor
+                .keys
+                .iter()
+                .any(|key| key.visible && key.id == change.key)
+                || matches!(change.action, Action::Macro { .. } | Action::Opaque { .. })
+            {
+                return Err("Key presets require visible keys and ordinary assignments".into());
+            }
+            let current = &draft[&change.layer][&change.key];
+            if !matches!(current, Action::Opaque { .. } | Action::Macro { .. })
+                && current != &change.action
+                && validate_edit(
+                    descriptor,
+                    &Change {
+                        action: current.clone(),
+                        ..change.clone()
+                    },
+                )
+                .is_ok()
+            {
+                edits.push(change);
+            }
+        }
+        Ok(edits)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypingPreset {
@@ -149,6 +236,39 @@ mod tests {
                     )
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn local_presets_keep_reserved_unknown_and_macro_keys_on_both_sides() {
+        let mut d = descriptor();
+        let ids: Vec<_> = d.keys.iter().take(5).map(|k| k.id.clone()).collect();
+        d.layers[0].read_only_keys.push(ids[0].clone());
+        let mut special = state(&d).bindings;
+        let base = special.get_mut("base").unwrap();
+        base.insert(ids[1].clone(), Action::Macro { slot: 2, mode: 1 });
+        base.insert(
+            ids[2].clone(),
+            Action::Opaque {
+                backend_id: "nia87".into(),
+                data: vec![99],
+                label: "Unknown".into(),
+            },
+        );
+        base.insert(ids[3].clone(), Action::Key(250));
+        base.insert(ids[4].clone(), Action::Key(5));
+        let ordinary = state(&d).bindings;
+        let saved = KeyPreset::capture(&d, &special).unwrap();
+        assert!(
+            !saved
+                .assignments
+                .iter()
+                .any(|c| c.layer == "base" && ids[..4].contains(&c.key))
+        );
+        for (from, to) in [(&ordinary, &special), (&special, &ordinary)] {
+            let changes = KeyPreset::capture(&d, from).unwrap().plan(&d, to).unwrap();
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].key, ids[4]);
         }
     }
 

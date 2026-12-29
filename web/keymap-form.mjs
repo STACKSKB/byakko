@@ -1,11 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { bindingLabel, bindingChanges } from "./keymap_view.mjs";
-import { node, button, field, choice, actions } from "./widgets.mjs";
+import { node, button, field, choice, actions, download } from "./widgets.mjs";
 
-export function createKeymapForm({ doc, runtime, redraw }) {
+export function createKeymapForm({ doc, win, runtime, redraw }) {
   let tool = "remap", preset = "Colemak";
   let shortcutKey = runtime.view.descriptor.shortcuts?.keys[0]?.usage ?? 4;
   const shortcutMods = new Set();
+
+  function localPreset(form, editor) {
+    form.append(node(doc, "h3", "Local key preset · Base and Fn"),
+      node(doc, "p", "Keeps macro bindings, reserved keys and unknown assignments unchanged.", "muted"));
+    const input = node(doc, "input");
+    input.type = "file"; input.accept = ".json"; input.disabled = !editor.canEdit || editor.dirty;
+    const target = runtime.identity();
+    input.addEventListener("change", async () => {
+      const file = input.files[0];
+      if (!file) return;
+      input.value = "";
+      try {
+        if (file.size > 65536) throw new Error("Key presets must be at most 64 KiB.");
+        const document = JSON.parse(await file.text());
+        if (!runtime.isCurrent(target)) throw new Error("Keyboard changed. Choose the file again.");
+        const result = await runtime.intent({type:"stageKeyPreset", document});
+        if (result.ok) runtime.announce(runtime.view.keymap.dirty ?
+          "Review the preset before saving assignments." : "Assignments already match this preset.");
+      } catch (error) { runtime.announce(String(error), true); }
+    });
+    field(doc, form, "Stage key preset", input);
+    form.append(button(doc, "Save key preset", async () => {
+      const result = await runtime.intent({type:"exportKeyPreset"});
+      if (result.ok) download(doc, win, "byakko-keys.json", JSON.stringify(result.outcome.document, null, 2));
+    }, !editor.canEdit));
+  }
 
   function render(panel, view, { layer, key }, macroNames) {
     const editor = view.keymap, descriptor = view.descriptor;
@@ -85,6 +111,7 @@ export function createKeymapForm({ doc, runtime, redraw }) {
       form.append(button(doc, `Stage ${preset}`, () => void runtime.intent({type:"stageTypingPreset", layer, preset}),
         !editor.canEdit || layer !== "base", "primary"));
       if (layer !== "base") form.append(node(doc, "p", "Choose Base to stage a preset.", "muted"));
+      localPreset(form, editor);
     }
     if (protectedKey && tool !== "presets") form.append(node(doc, "p", "This key cannot be changed.", "muted"));
     panel.append(form);
