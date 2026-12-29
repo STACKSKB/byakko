@@ -1,11 +1,14 @@
 //! One local file job at a time. Core validates imported programs; files never write HID.
-use crate::form::files::{Form, Operation};
+use crate::form::files::{Form, GalleryKind, GalleryMessage, GalleryOperation, Operation};
 use byakko_core::editor::picture::Colors;
 use byakko_core::{
     model::macros::{Choice, Document},
     session::{Connection, Session},
 };
-use byakko_devices::{nia87::artwork, storage};
+use byakko_devices::{
+    nia87::artwork,
+    storage::{self, gallery},
+};
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -19,7 +22,20 @@ pub struct Ticket {
 #[derive(Clone, Debug)]
 pub enum Value {
     Keys(byakko_core::editor::keymap_presets::KeyPreset),
-    Picture { colors: Colors, context: Vec<u8> },
+    Picture {
+        colors: Colors,
+        context: Vec<u8>,
+    },
+    GalleryPicture {
+        look: gallery::SavedLook,
+        context: Vec<u8>,
+    },
+    Gallery(gallery::Catalog),
+    GalleryEdited {
+        catalog: gallery::Catalog,
+        selected: Option<String>,
+        notice: String,
+    },
     Imported(Document),
     Labels(Option<BTreeMap<String, String>>),
     SavedLabels(BTreeMap<String, String>),
@@ -36,13 +52,16 @@ pub struct Completion {
 
 pub enum Accepted {
     Picture(Colors),
+    GalleryPicture(gallery::SavedLook),
     Imported(String),
     Finished(String),
 }
 
+type Work = Box<dyn FnOnce() -> Result<Value, String> + Send>;
+
 pub struct Job {
     ticket: Ticket,
-    work: Box<dyn FnOnce() -> Result<Value, String> + Send>,
+    work: Work,
 }
 impl Job {
     pub fn run(self) -> Completion {
@@ -80,6 +99,7 @@ pub struct Files {
     next: u64,
     labels_directory: Option<PathBuf>,
     labels_loaded: bool,
+    gallery_directory: Option<PathBuf>,
 }
 
 impl Files {
@@ -90,6 +110,10 @@ impl Files {
             .flat_map(|editor| editor.capabilities().slots.iter())
             .map(|slot| (slot.id.clone(), slot.label.clone()))
             .collect();
+        let gallery_directory = data_directory.as_ref().map(|root| {
+            root.join("galleries")
+                .join(&session.descriptor().backend_id)
+        });
         let labels_directory = data_directory.map(|root| {
             root.join("macro-labels")
                 .join(&session.descriptor().backend_id)
@@ -98,12 +122,14 @@ impl Files {
             form: Form {
                 saved_names: names.clone(),
                 names,
+                gallery_available: gallery_directory.is_some(),
                 ..Form::default()
             },
             pending: None,
             next: 0,
             labels_loaded: labels_directory.is_none(),
             labels_directory,
+            gallery_directory,
         }
     }
     pub fn busy(&self) -> bool {
@@ -114,6 +140,40 @@ impl Files {
     }
     pub fn can_save_labels(&self) -> bool {
         self.labels_directory.is_some()
+    }
+
+    pub fn gallery_message(
+        &mut self,
+        kind: GalleryKind,
+        message: GalleryMessage,
+    ) -> Option<Operation> {
+        let loaded = self.form.gallery.is_some();
+        let valid_selection = match &message {
+            GalleryMessage::Select(name) => self
+                .form
+                .gallery
+                .as_ref()
+                .is_some_and(|catalog| catalog.contains(kind, name)),
+            _ => true,
+        };
+        let form = self.form.gallery_form_mut(kind);
+        match message {
+            GalleryMessage::Toggle => {
+                form.expanded = !form.expanded;
+                if !form.expanded {
+                    form.deleting = None;
+                }
+                if form.expanded && !loaded && self.gallery_directory.is_some() {
+                    return Some(Operation::Gallery(GalleryOperation::Load));
+                }
+            }
+            GalleryMessage::Name(name) => form.name = name,
+            GalleryMessage::Select(name) if valid_selection => form.select(Some(name)),
+            GalleryMessage::AskDelete => form.deleting.clone_from(&form.selected),
+            GalleryMessage::CancelDelete => form.deleting = None,
+            GalleryMessage::Select(_) => {}
+        }
+        None
     }
 
     pub fn begin(
@@ -127,7 +187,7 @@ impl Files {
             return Err("Finish the current operation before file work".into());
         }
         let slot = session.macros().map(|editor| editor.slot().to_owned());
-        let work: Box<dyn FnOnce() -> Result<Value, String> + Send> = match operation {
+        let work: Work = match operation {
             Operation::ImportKeys => {
                 let path = path(&self.form.preset_path)?;
                 Box::new(move || storage::load_json(&path, 64 * 1024).map(Value::Keys))
@@ -241,6 +301,11 @@ impl Files {
                     })
                 }
             }
+            Operation::Gallery(operation) => {
+                let work = self.gallery_work(operation, session, picture);
+                self.form.gallery_error = work.as_ref().err().cloned();
+                work?
+            }
         };
         self.next = self
             .next
@@ -254,6 +319,121 @@ impl Files {
         };
         self.pending = Some(ticket.clone());
         Ok(Job { ticket, work })
+    }
+
+    fn gallery_work(
+        &self,
+        operation: GalleryOperation,
+        session: &Session,
+        picture: &crate::form::picture::Form,
+    ) -> Result<Work, String> {
+        let directory = self
+            .gallery_directory
+            .clone()
+            .ok_or("The per-user Byakko data folder is unavailable.")?;
+        let kind = match operation {
+            GalleryOperation::Load => {
+                return Ok(Box::new(move || {
+                    gallery::load(&directory).map(Value::Gallery)
+                }));
+            }
+            GalleryOperation::Save(kind)
+            | GalleryOperation::Stage(kind)
+            | GalleryOperation::Rename(kind)
+            | GalleryOperation::Delete(kind) => kind,
+        };
+        let catalog = self
+            .form
+            .gallery
+            .as_ref()
+            .ok_or("Load the gallery first.")?;
+        let form = self.form.gallery_form(kind);
+        let selected = || form.selected.clone().ok_or("Choose a saved item first.");
+        let picture_editor = || {
+            session
+                .picture()
+                .filter(|editor| {
+                    editor.capabilities().backend_id == "nia87"
+                        && editor.status() == &byakko_core::editor::Status::Ready
+                        && editor.draft().is_some()
+                })
+                .ok_or("Load per-key colors first.")
+        };
+        let (edit, selected, notice) = match operation {
+            GalleryOperation::Load => unreachable!("load handled without an open gallery"),
+            GalleryOperation::Stage(_) => {
+                let source = catalog
+                    .entry(kind, &selected()?)
+                    .ok_or("That saved item no longer exists. Reload the gallery.")?;
+                let value = match source {
+                    gallery::Entry::Configuration(preset) => Value::Keys(preset),
+                    gallery::Entry::Lighting(look) => {
+                        if picture.has_preview() {
+                            return Err("Apply or revert the current preview first.".into());
+                        }
+                        let context = picture_editor()?
+                            .baseline()
+                            .ok_or("Read colors first.")?
+                            .context_revision
+                            .clone();
+                        Value::GalleryPicture { look, context }
+                    }
+                };
+                return Ok(Box::new(move || Ok(value)));
+            }
+            GalleryOperation::Save(_) => {
+                let name = gallery::name(&form.name)?;
+                let entry = match kind {
+                    GalleryKind::Configuration => {
+                        gallery::Entry::Configuration(session.key_preset()?)
+                    }
+                    GalleryKind::Lighting => {
+                        gallery::Entry::Lighting(picture.saved_look(picture_editor()?)?)
+                    }
+                };
+                (
+                    gallery::Edit::Create {
+                        name: name.clone(),
+                        entry,
+                    },
+                    Some(name),
+                    "Saved a new item to this gallery.",
+                )
+            }
+            GalleryOperation::Rename(_) => {
+                let from = selected()?;
+                let to = gallery::name(&form.name)?;
+                (
+                    gallery::Edit::Rename {
+                        kind,
+                        from,
+                        to: to.clone(),
+                    },
+                    Some(to),
+                    "Saved item renamed.",
+                )
+            }
+            GalleryOperation::Delete(_) => {
+                let name = selected()?;
+                if form.deleting.as_deref() != Some(&name) {
+                    return Err("Confirm the item to delete first.".into());
+                }
+                (
+                    gallery::Edit::Delete { kind, name },
+                    None,
+                    "Saved item deleted.",
+                )
+            }
+        };
+        let revision = catalog.revision();
+        Ok(Box::new(move || {
+            let catalog = gallery::save(&directory, revision, edit)?;
+            Ok(Value::GalleryEdited {
+                catalog,
+                selected,
+                notice: notice.into(),
+            })
+        }))
     }
 
     pub fn accept(
@@ -270,7 +450,10 @@ impl Files {
         }
         if matches!(
             completion.ticket.operation,
-            Operation::ImportMacro | Operation::ImportPicture | Operation::ImportKeys
+            Operation::ImportMacro
+                | Operation::ImportPicture
+                | Operation::ImportKeys
+                | Operation::Gallery(GalleryOperation::Stage(_))
         ) && completion.ticket.connection != *session.connection()
         {
             return Some(Err(
@@ -278,7 +461,7 @@ impl Files {
             ));
         }
         let result = completion.result.and_then(|value| match (completion.ticket.operation, value) {
-            (Operation::ImportKeys, Value::Keys(preset)) => {
+            (Operation::ImportKeys | Operation::Gallery(GalleryOperation::Stage(GalleryKind::Configuration)), Value::Keys(preset)) => {
                 session.stage_key_preset(preset)?;
                 Ok(Accepted::Finished(if session.keymap().dirty() {
                     "Review the preset before saving assignments.".into()
@@ -290,6 +473,31 @@ impl Files {
                     return Err("Layer changed during PNG import. Load the selected layer and try again.".into());
                 }
                 Ok(Accepted::Picture(colors))
+            }
+            (Operation::Gallery(GalleryOperation::Stage(GalleryKind::Lighting)), Value::GalleryPicture { look, context }) => {
+                if session.picture().and_then(|editor| editor.baseline()).is_none_or(|b| b.context_revision != context) {
+                    return Err("Layer changed before preview. Load the selected layer and try again.".into());
+                }
+                Ok(Accepted::GalleryPicture(look))
+            }
+            (Operation::Gallery(GalleryOperation::Load), Value::Gallery(catalog)) => {
+                for kind in [GalleryKind::Configuration, GalleryKind::Lighting] {
+                    let form = self.form.gallery_form_mut(kind);
+                    if form.selected.as_deref().is_some_and(|name| !catalog.contains(kind, name)) {
+                        form.select(None);
+                    }
+                    form.deleting = None;
+                }
+                self.form.gallery = Some(catalog);
+                Ok(Accepted::Finished("Local galleries loaded.".into()))
+            }
+            (
+                Operation::Gallery(GalleryOperation::Save(kind) | GalleryOperation::Rename(kind) | GalleryOperation::Delete(kind)),
+                Value::GalleryEdited { catalog, selected, notice },
+            ) => {
+                self.form.gallery = Some(catalog);
+                self.form.gallery_form_mut(kind).select(selected);
+                Ok(Accepted::Finished(notice))
             }
             (Operation::ExportPicture, Value::Exported) => Ok(Accepted::Finished("Saved per-key colors to a new PNG.".into())),
             (Operation::ImportMacro, Value::Imported(document)) => {
@@ -340,6 +548,9 @@ impl Files {
             }
             _ => Err("File worker returned a result for another operation".into()),
         });
+        if matches!(completion.ticket.operation, Operation::Gallery(_)) {
+            self.form.gallery_error = result.as_ref().err().cloned();
+        }
         Some(result)
     }
 }

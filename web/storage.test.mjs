@@ -2,14 +2,20 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { BackupStore } from "./storage.mjs";
 
-test("version-two upgrade preserves backups and stores names only for the selected product", async () => {
-  const stores = new Set(["backups"]);
+test("version-three upgrade preserves backups and macro names and adds the gallery index", async () => {
+  const stores = new Set(["backups", "macroNames"]);
   const records = new Map();
+  const indexes = new Map();
   let closed = false;
   const database = {
     close() { closed = true; },
     objectStoreNames: { contains: name => stores.has(name) },
-    createObjectStore(name) { stores.add(name); },
+    createObjectStore(name, options) {
+      assert.equal(name, "gallery");
+      assert.deepEqual(options, { keyPath: "id", autoIncrement: true });
+      stores.add(name);
+      return { createIndex(name, path) { indexes.set(name, path); } };
+    },
     transaction(name) {
       const transaction = {
         objectStore() {
@@ -28,7 +34,7 @@ test("version-two upgrade preserves backups and stores names only for the select
   const indexedDB = {
     open(name, version) {
       assert.equal(name, "byakko");
-      assert.equal(version, 2);
+      assert.equal(version, 3);
       const request = { result: database };
       queueMicrotask(() => { request.onupgradeneeded(); request.onsuccess(); });
       return request;
@@ -41,7 +47,8 @@ test("version-two upgrade preserves backups and stores names only for the select
   assert.deepEqual(await storage.macroNames({ vendorId: 0x3151, productId: 0x4011 }), {});
   await storage.saveMacroName(selected, "slot-1", "");
   assert.deepEqual(await storage.macroNames(selected), {});
-  assert.deepEqual([...stores], ["backups", "macroNames"]);
+  assert.deepEqual([...stores], ["backups", "macroNames", "gallery"]);
+  assert.equal(indexes.get("kind"), "kind");
   database.onversionchange();
   assert.equal(closed, true);
 });

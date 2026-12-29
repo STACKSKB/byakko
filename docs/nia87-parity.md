@@ -19,13 +19,13 @@ The selected registrations do not establish official Bluetooth support.
 
 | Selected driver surface | Byakko desktop and WebHID | Difference or limitation |
 | --- | --- | --- |
-| Main and FnSetting | Regular keys, Ctrl/Alt/Shift/Win combinations, disabled assignments, media, mouse buttons, wheel, macro modes, Base Fn assignment | **Reset key** stages the original physical usage of one of 86 writable Base keys. Review and save explicitly. The physical Fn key, system positions on Fn and Fn+Esc stay protected. No inferred Fn defaults. |
-| Configuration menu | Under **Typing preset** or **Presets**, save a new key preset file or stage it for review. The file covers editable Base and Fn assignments. | Use filenames to organize presets. No in-app Add/Rename/Delete list or cloud Share. Macro references, opaque or unadvertised values and reserved positions are excluded and kept on the target. No raw configuration import. |
+| Main and FnSetting | Regular keys, Ctrl/Alt/Shift/Win combinations, disabled assignments, media, mouse buttons, wheel, macro modes, Base Fn assignment | **Reset key** stages the original physical usage on 86 writable Base positions or the captured factory assignment on 66 editable Fn positions. The physical Fn key, System keys on Fn and Fn+Esc stay protected. |
+| Configuration menu | Save, select, rename or delete local Base and Fn presets. Stage a saved preset for review or use JSON files. | Presets preserve macro references, unrecognized assignments and protected positions on the target. They contain no raw configuration or macro programs. |
 | Other Setting | Debounce (Key Sensitivity) 1–10, automatic OS detection, separate radio and Bluetooth light-off (1–60 min) and sleep (10–60 min) controls, explicit read | The timer names now distinguish backlight off from sleeping. Existing field IDs and wire order are unchanged. The report-rate catalog lacks the selected keyboard UI flag. No setter is exposed. |
 | Macro | Record, add/edit/remove events, clear, measured or fixed delay, slot storage, counted, toggle and hold playback bindings | Saving a program or binding does not establish its physical playback or timing. Recording is local to the configurator. |
 | Light | Off plus the 22 selected catalog modes, including per-key lighting, Screen Follow and both music modes | The native client uses OS samplers. Browser capture requires user selection and a supported audio source. Neither client enables Backlight automatically. |
-| Light Edit and My Work | Layer 1/2/3, brush, random color per painted key, **Clear frame**, static PNG preview and export, local Looks, explicit preview apply | Byakko uses files in place of a managed Upload/Delete gallery. PNG is the supported image format. Ordinary paints autosave. Artwork and Clear frame are previews until **Apply look**. |
-| Header and About | Diagnostics displays the app version and shows firmware and profile after a verified keymap read. Local appearance settings are available. | No device-wide factory reset, firmware upgrade, vendor updater, account, online sharing, or matching language and background-image controls. Whole-archive restore remains deferred. |
+| Light Edit and My Work | Layer 1/2/3, brush, random color per painted key, **Clear frame**, static PNG preview and export, local Looks, explicit preview apply | The local lighting gallery saves named frames and brush settings. Rename or delete a saved look, or preview it on a loaded layer. Ordinary paints autosave. Artwork, saved looks and Clear frame remain previews until **Apply look**. |
+| Header and About | Diagnostics displays the app version and shows firmware and profile after a verified keymap read. Diagnostics also offers confirmed **Factory reset** on USB and 2.4 GHz. Local appearance settings are available. | Bluetooth reset is unsupported. Firmware flashing, vendor login, cloud sharing and full archive restore are outside this workflow. The app does not match the driver's language or background image options. |
 
 The selected UI has no gamepad, Snap, magnetic-switch or screen-device
 configuration panel. A shared encoder or command number alone does not
@@ -37,20 +37,56 @@ pages. Byakko keeps transport acceptance distinct from a later explicit read.
 
 ## Using the new controls
 
-- **Keys** → select a changed Base key → **Reset key** → review → **Save assignments**.
-  **Save new preset** writes the current assignments including drafts to a
-  new JSON file. Finish or revert pending edits before staging another file.
-  Staging a preset makes no device request.
+- Select a changed Base or Fn key and choose **Reset key**. To stage the
+  editable Fn defaults together, choose **Fn** → **Typing preset** (web
+  **Presets**) → **Stage Fn defaults**. Review the changes before saving.
+- **Keys** → **Typing preset** → **Configuration gallery** (web **Keymap**
+  → **Presets** → **Key preset gallery**). Name and save the current
+  assignments, including drafts. Finish or revert pending edits before
+  staging another preset. Staging makes no device request. JSON file
+  export and import remain available.
 - **Lighting** → **Per-key colors** → select a layer and load its colors.
   Choose **Clear frame** for a blank preview, or **Preview PNG** for a static
   image up to 20 MiB and 16 megapixels. Byakko stretches the image to the
   board, samples each key center and blends transparency over black. **Save
   PNG** exports all 87 displayed colors. Reopening this PNG preserves them.
-  **Revert preview** discards the preview without sending a frame.
+  **Lighting gallery** saves the displayed frame with its brush color and
+  random-color setting. Preview a saved look on the desired layer before
+  applying it. **Revert preview** discards the preview without sending a frame.
 - **Lighting** → a Follow mode. If prompted, go to **Settings**, read and
   enable Backlight, then save it. **Stop & restore** sends the saved onboard
   bytes and checks a fresh reply. A different reply means restoration failed.
   A missing reply leaves restoration unverified. Read Lighting before retrying.
+
+## Reset scope and evidence
+
+The selected driver has no populated default Fn matrix and its per-key
+fallback uses the physical usage. Byakko uses the observed factory bindings
+for firmware `0x0100`, profile 0. Eight Fn pages read after an onboard
+reset matched a separate stock capture. The SHA-256 of the 512 bytes was
+`f0a724ffe4e37e61700e09d802fb85412560dd9f4f03634dcb333960596c942e`.
+F1–F12 restore brightness down/up, Win+Tab, Win+E, mail, browser home,
+previous, play/pause, next, mute, volume down/up. The other 54 editable
+positions return to the zero binding. Bulk staging preserves macro references
+and unknown assignments. Protected positions remain unchanged.
+
+**Diagnostics** → **Factory reset** → **Reset keyboard** can erase onboard
+changes. Finish edits and previews first. Use only a keyboard you can afford
+to reset. Byakko reads the selected keyboard and commits a private local
+backup before sending the command. The backup contains both maps, settings,
+lighting, the active picture and all 50 macro slots. It omits other pictures.
+A failed capture or backup blocks the send. After submission, keep the keyboard
+connected. The UI can export the pre-reset capture after an accepted send.
+There is no full restore button. Local galleries are separate.
+
+To reproduce the command check without a keyboard, instantiate the selected
+registration with a recording feature writer and invoke its `setReSet`
+handler. Both registrations emit a 64-byte zero-filled buffer with opcode
+`02` and checksum type 0 (BIT7). The helper adds `FD` at offset 7 before
+HID submission. Byakko applies that checksum, uses the selected transport
+once, waits two seconds and refreshes loaded features. Transport acceptance
+alone does not establish that the firmware reset. If submission is uncertain,
+read or reconnect before editing. Byakko never retries the reset automatically.
 
 ## Transport and remaining checks
 
@@ -59,6 +95,12 @@ pages. Byakko keeps transport acceptance distinct from a later explicit read.
 | Native USB, receiver, Bluetooth | Selected-device configuration and Follow, including baseline restoration | The short Windows receiver checks and one confirmed Bluetooth lighting fix do not qualify sustained streaming, every variant, or interrupted restoration. |
 | WebHID USB and receiver | Device-bound feature queue, simulated Follow, stop and error handling. The receiver validates the paired board and relays both length and payload. | Physical receiver capture and recovery, browser audio permissions, notification delivery on the receiver. No WebHID Bluetooth path. |
 | Linux | Native build, demo and simulated operations | Actual access, notifications, input, audio, keyboard saves and playback. Native screen capture requires X11. Wayland capture is unsupported. |
+
+The factory reset command and Fn defaults require physical qualification.
+Start with local gallery round trips and cancelled reset. On a disposable
+test board, separately confirm reset, inspect both maps, settings, macro
+slots and lighting, then reconnect and read again. Check USB and the receiver
+separately. No Bluetooth reset command has been established.
 
 For a coordinated hardware check, save a diagnostic capture, record the
 current effect and choose a single connection. Try Screen Follow with solid

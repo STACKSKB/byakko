@@ -117,6 +117,16 @@ pub trait Device: Send + 'static {
         })
     }
 
+    fn factory_reset(
+        &mut self,
+        _backup_dir: &Path,
+    ) -> Result<archive::NativeArchive, ApplyFailure> {
+        Err(ApplyFailure {
+            message: "Factory reset is unavailable for this device".into(),
+            recovery: Recovery::NotAttempted,
+        })
+    }
+
     fn archive_capabilities(&self) -> Option<archive::ArchiveCapabilities> {
         None
     }

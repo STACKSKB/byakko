@@ -261,6 +261,23 @@ impl Access {
         configuration::capture_selected(self.selection(), progress)
     }
 
+    pub(crate) fn factory_reset(
+        &self,
+        backup_dir: &std::path::Path,
+    ) -> ApplyResult<byakko_core::model::archive::NativeArchive> {
+        if !matches!(self.target.product_id(), 0x4015 | 0x4011) {
+            return Err(apply_error::not_attempted(
+                "Use wired USB or the 2.4 GHz receiver for factory reset",
+            ));
+        }
+        let result = configuration::factory_reset(self.selection(), backup_dir);
+        if !matches!(&result, Err(error) if error.recovery == byakko_core::contract::Recovery::NotAttempted)
+        {
+            self.identity.invalidate();
+        }
+        result
+    }
+
     pub fn apply_configuration(
         &self,
         expected: &byakko_protocol::nia87::configuration::Configuration,

@@ -54,6 +54,7 @@ struct App {
     page: Page,
     link: Link,
     transport_switch: Option<String>,
+    reset_confirmation: Option<Connection>,
     #[cfg(target_os = "linux")]
     keyboard_access: crate::form::application::KeyboardAccess,
     closing: Closing,
@@ -133,6 +134,7 @@ impl App {
             session,
             link: Link::new(attach),
             transport_switch: None,
+            reset_confirmation: None,
             #[cfg(target_os = "linux")]
             keyboard_access: Default::default(),
             closing: Closing::Open,
@@ -268,6 +270,17 @@ impl App {
                     | Message::Discard
                     | Message::KeepEditing
                     | Message::FileComplete(_)
+            )
+        {
+            return Task::none();
+        }
+        if self.reset_confirmation.is_some()
+            && !matches!(
+                message,
+                Message::Poll(_)
+                    | Message::Close
+                    | Message::ConfirmFactoryReset
+                    | Message::CancelFactoryReset
             )
         {
             return Task::none();
@@ -438,7 +451,7 @@ impl App {
             Message::Picture(message) => return self.update_picture(message),
             Message::Settings(message) => return self.update_settings(message),
             Message::Macros(message) => return self.update_macro(message),
-            Message::Keys(message) => match self.keys.update(message, self.session.keymap()) {
+            Message::Keys(message) => match self.keys.update(message, &self.session) {
                 Ok(Some(keymap::Intent::Edit(change))) => match self.session.edit(change) {
                     Ok(()) => {
                         self.keys.sync_shortcut(self.session.keymap());
@@ -446,6 +459,20 @@ impl App {
                     }
                     Err(reason) => self.notice = reason,
                 },
+                Ok(Some(keymap::Intent::FnDefaults)) => {
+                    match byakko_devices::nia87::stage_fn_defaults(&mut self.session) {
+                        Ok(()) => {
+                            self.keys.sync_shortcut(self.session.keymap());
+                            self.notice = if self.session.keymap().dirty() {
+                                "Fn defaults staged. Review before saving assignments."
+                            } else {
+                                "Editable Fn assignments already match the defaults."
+                            }
+                            .into();
+                        }
+                        Err(reason) => self.notice = reason,
+                    }
+                }
                 Ok(Some(keymap::Intent::Preset(choice))) => {
                     let preset = match choice {
                         keymap::PresetChoice::Colemak => {
@@ -519,6 +546,25 @@ impl App {
                 }
             }
             Message::CancelTransportSwitch => self.transport_switch = None,
+            Message::RequestFactoryReset => {
+                if self.can_reset() {
+                    self.reset_confirmation = Some(self.session.connection().clone());
+                }
+            }
+            Message::CancelFactoryReset => self.reset_confirmation = None,
+            Message::ConfirmFactoryReset => {
+                if self.reset_confirmation.take().as_ref() == Some(self.session.connection())
+                    && self.can_reset()
+                {
+                    let request = self.session.factory_reset();
+                    if request.is_ok()
+                        && let Some(worker) = self.link.executor()
+                    {
+                        worker.cancel_catalog();
+                    }
+                    return self.submit(request);
+                }
+            }
             Message::ObserveDevice(at) => return self.observe_device(at),
             Message::DeviceEvent(_) => unreachable!("device events handled before activity guards"),
             Message::Close => return self.close(),
@@ -662,6 +708,11 @@ impl App {
             return Task::none();
         }
         match message {
+            files::Message::Gallery(kind, message) => {
+                if let Some(operation) = self.files.gallery_message(kind, message) {
+                    return self.begin_file(operation);
+                }
+            }
             files::Message::MacroPath(path) => self.files.form.macro_path = path,
             files::Message::PicturePath(path) => self.files.form.picture_path = path,
             files::Message::PresetPath(path) => self.files.form.preset_path = path,
@@ -717,6 +768,17 @@ impl App {
                 self.closing = Closing::Open;
                 self.notice = reason;
                 return Task::none();
+            }
+            Some(Ok(FileAccepted::GalleryPicture(look))) => {
+                let result = self
+                    .session
+                    .picture()
+                    .filter(|_| view::application::picture_is_displayed(&self.session))
+                    .ok_or("Load the selected layer and try again.".to_owned())
+                    .and_then(|editor| self.picture.preview_saved_look(look, editor));
+                self.notice = result.err().unwrap_or_else(|| {
+                    "Preview ready. Apply look to send it to the keyboard.".into()
+                });
             }
             Some(Ok(FileAccepted::Picture(colors))) => {
                 let result = self
@@ -1280,7 +1342,14 @@ impl App {
                 return Task::none();
             }
         };
-        self.notice.clear();
+        self.notice = if matches!(
+            command.payload,
+            byakko_core::contract::CommandPayload::FactoryReset
+        ) {
+            "Backing up the keyboard and sending reset. Keep the keyboard connected.".into()
+        } else {
+            String::new()
+        };
         self.keys.catalog.input = catalog::InputMode::Browse;
         self.link.invalidate_discovery();
         self.deliver(command)
@@ -1312,7 +1381,24 @@ impl App {
             .min(u64::MAX as u128) as u64
     }
 
+    fn can_reset(&self) -> bool {
+        self.page == Page::Archive
+            && self.closing == Closing::Open
+            && self.link.selected_bus() != Some(byakko_devices::hid::Bus::Bluetooth)
+            && !self.link.settling()
+            && !self.recording.pending()
+            && !self.host.busy()
+            && !self.files.busy()
+            && !self.picture.has_preview()
+            && self.macros.composer == macros::Composer::Closed
+            && !self.autosave.pending()
+            && self.session.check_factory_reset().is_ok()
+    }
+
     fn can_observe(&self) -> bool {
+        if self.reset_confirmation.is_some() {
+            return false;
+        }
         self.closing == Closing::Open
             && self.transport_switch.is_none()
             && !self.recording.pending()
@@ -1505,6 +1591,28 @@ impl App {
             }
             Outcome::SettingsLoaded => self.notice = "Settings loaded.".into(),
             Outcome::SettingsSaved => self.notice = "Setting saved and read back.".into(),
+            Outcome::FactoryReset(result) => {
+                if let Err(failure) = result {
+                    self.closing = Closing::Open;
+                    self.notice =
+                        if failure.recovery == byakko_core::contract::Recovery::NotAttempted {
+                            format!("Reset was not sent. {}", failure.message)
+                        } else {
+                            self.picture = picture::Form::default();
+                            self.lighting.mode = None;
+                            format!(
+                                "Reset status unknown. Read or reconnect before editing. {}",
+                                failure.message
+                            )
+                        };
+                    return Task::none();
+                }
+                self.files.form.saved_capture = None;
+                self.picture = picture::Form::default();
+                self.lighting.mode = None;
+                self.observation.after_factory_reset(&self.session);
+                self.notice = "Reset sent. Refreshing the keyboard. The pre-reset capture is available in Diagnostics.".into();
+            }
             Outcome::ArchiveCaptured => {
                 self.files.form.saved_capture = None;
                 self.notice =
@@ -1647,6 +1755,7 @@ impl App {
     }
 
     fn close(&mut self) -> Task<Message> {
+        self.reset_confirmation = None;
         self.transport_switch = None;
         self.tester.pause();
         if self.appearance.submitted.is_some() {
@@ -1695,11 +1804,7 @@ impl App {
     }
 
     fn has_unsaved_changes(&self) -> bool {
-        self.session.keymap().dirty()
-            || self.session.macros().is_some_and(|editor| editor.dirty())
-            || self.session.lighting().is_some_and(|editor| editor.dirty())
-            || self.session.picture().is_some_and(|editor| editor.dirty())
-            || self.session.settings().is_some_and(|editor| editor.dirty())
+        self.session.has_unsaved_changes()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1707,6 +1812,11 @@ impl App {
         let mut subscriptions = vec![close];
         if self.closing == Closing::ConfirmDiscard {
             subscriptions.push(iced::keyboard::listen().filter_map(modal_escape));
+        } else if self.reset_confirmation.is_some() {
+            subscriptions.push(
+                iced::keyboard::listen()
+                    .filter_map(|event| modal_escape(event).map(|_| Message::CancelFactoryReset)),
+            );
         } else if self.transport_switch.is_some() {
             subscriptions.push(
                 iced::keyboard::listen().filter_map(|event| {
@@ -1837,6 +1947,9 @@ impl App {
                     .map(|rule| (rule, &self.keyboard_access)),
                 can_choose_transport: self.can_choose_transport(),
                 confirm_transport_switch: self.transport_switch.is_some(),
+                confirm_reset: self.reset_confirmation.is_some(),
+                can_reset: self.can_reset(),
+                bluetooth: self.link.selected_bus() == Some(byakko_devices::hid::Bus::Bluetooth),
                 keys: &self.keys,
                 macros: &self.macros,
                 lighting: &self.lighting,

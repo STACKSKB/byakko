@@ -46,7 +46,11 @@ export class TestDevice extends EventTarget {
     this.calls.push({ kind: "send", report: [...report] });
     await this.beforeSend?.(report);
     if (report[0] >= 0x80) { this.request = report; return; }
-    if (report[0] === 0x13 || report[0] === 0x15) {
+    if (report[0] === 0x02) {
+      if (report[7] !== 0xfd || report.some((v, i) => i !== 0 && i !== 7 && v)) throw new Error("Invalid reset report");
+      // Sentinel change distinguishes refreshed bindings from the cached test map.
+      this.fn.set([3, 0, 112, 0], 12 * 4);
+    } else if (report[0] === 0x13 || report[0] === 0x15) {
       (report[0] === 0x13 ? this.base : this.fn).set(report.slice(8, 12), report[2] * 4);
     } else if (report[0] === 0x07) {
       this.lighting.set(report.slice(1, 8), 1);
@@ -174,10 +178,27 @@ export class ReceiverDevice extends TestDevice {
 
 export class TestStore {
   records = [];
+  #gallery = new Map();
+  #nextGalleryId = 1;
   constructor(log = []) { this.log = log; }
   async save(record, device) {
     this.log.push({ kind: "backup", feature: record.feature });
     this.records.push(structuredClone({ record, vendorId: device.vendorId, productId: device.productId }));
   }
   async all() { return structuredClone(this.records); }
+  async galleryEntries(kind) {
+    return structuredClone([...this.#gallery.values()].filter(entry => entry.kind === kind));
+  }
+  async addGalleryEntry(kind, name, value) {
+    const entry = {id: this.#nextGalleryId++, kind, name, value};
+    this.#gallery.set(entry.id, structuredClone(entry));
+    return entry;
+  }
+  async renameGalleryEntry(id, name) {
+    const entry = this.#gallery.get(id);
+    if (!entry) return;
+    entry.name = name;
+    return structuredClone(entry);
+  }
+  async deleteGalleryEntry(id) { this.#gallery.delete(id); }
 }

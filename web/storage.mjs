@@ -4,13 +4,18 @@ export class BackupStore {
   #database;
   constructor(indexedDB = globalThis.indexedDB) {
     this.#database = new Promise((resolve, reject) => {
-      const request = indexedDB.open("byakko", 2);
+      const request = indexedDB.open("byakko", 3);
       request.onupgradeneeded = () => {
         if (!request.result.objectStoreNames.contains("backups")) {
           request.result.createObjectStore("backups", { keyPath: "id", autoIncrement: true });
         }
         if (!request.result.objectStoreNames.contains("macroNames")) {
           request.result.createObjectStore("macroNames", { keyPath: "id" });
+        }
+        if (!request.result.objectStoreNames.contains("gallery")) {
+          const gallery = request.result.createObjectStore("gallery", { keyPath: "id", autoIncrement: true });
+          gallery.createIndex("kind", "kind");
+          gallery.createIndex("name", ["kind", "normalizedName"], {unique: true});
         }
       };
       request.onsuccess = () => {
@@ -27,7 +32,7 @@ export class BackupStore {
         this.#database.catch(() => {});
         reject(request.error);
       };
-      request.onblocked = () => reject(new Error("Close other Byakko tabs to open backup storage."));
+      request.onblocked = () => reject(new Error("Close other Byakko tabs to open local storage."));
     });
     // An unavailable store is reported when a save requests its backup.
     this.#database.catch(() => {});
@@ -86,5 +91,47 @@ export class BackupStore {
       transaction.onabort = () => reject(transaction.error ?? new Error("Local macro name was not saved."));
       transaction.onerror = () => reject(transaction.error);
     });
+  }
+
+  #gallery(mode, operation) {
+    return this.#database.then(database => new Promise((resolve, reject) => {
+      const transaction = mode === "readonly" ? database.transaction("gallery", mode) :
+        database.transaction("gallery", mode, { durability: "strict" });
+      let result;
+      transaction.oncomplete = () => resolve(result);
+      transaction.onabort = () => reject(transaction.error?.name === "ConstraintError"
+        ? new Error("That name is already in this gallery.") : transaction.error ?? new Error("Local gallery transaction did not finish."));
+      operation(transaction.objectStore("gallery"), value => { result = value; });
+    }));
+  }
+
+  galleryEntries(kind) {
+    return this.#gallery("readonly", (store, complete) => {
+      const request = store.index("kind").getAll(kind);
+      request.onsuccess = () => complete(request.result);
+    });
+  }
+
+  addGalleryEntry(kind, name, value) {
+    return this.#gallery("readwrite", (store, complete) => {
+      const request = store.add({ kind, name, normalizedName: name.toLowerCase(), value });
+      request.onsuccess = () => complete({ id: request.result, kind, name, value });
+    });
+  }
+
+  renameGalleryEntry(id, name) {
+    return this.#gallery("readwrite", (store, complete) => {
+      const read = store.get(id);
+      read.onsuccess = () => {
+        if (!read.result) return;
+        const entry = { ...read.result, name, normalizedName: name.toLowerCase() };
+        store.put(entry);
+        complete(entry);
+      };
+    });
+  }
+
+  deleteGalleryEntry(id) {
+    return this.#gallery("readwrite", store => store.delete(id));
   }
 }

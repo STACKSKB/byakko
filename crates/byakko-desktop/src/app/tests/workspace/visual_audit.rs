@@ -72,6 +72,8 @@ fn export_screen_matrix() {
     }
     let mut app = fixture();
     app.config.data_directory = Some(dir.clone());
+    app.files.form.gallery_available = true;
+    app.files.form.gallery = Some(Default::default());
     app.link
         .monitor(Discovery::spawn(|| ready("receiver")).unwrap());
     let fields = app
@@ -120,6 +122,11 @@ fn export_screen_matrix() {
         app.keys.pane = pane;
         render(&app, name);
     }
+    app.files
+        .form
+        .gallery_form_mut(files::GalleryKind::Configuration)
+        .expanded = true;
+    render(&app, "configuration-gallery");
     app.page = Page::Macros;
     for (screen, name) in [
         (macros::Screen::Library, "library"),
@@ -136,6 +143,11 @@ fn export_screen_matrix() {
         lighting::Mode::PerKey,
     )));
     render(&app, "per-key");
+    app.files
+        .form
+        .gallery_form_mut(files::GalleryKind::Lighting)
+        .expanded = true;
+    render(&app, "lighting-gallery");
     let modes = app
         .session
         .lighting()
@@ -164,6 +176,11 @@ fn export_screen_matrix() {
     ] {
         app.page = page;
         render(&app, name);
+        if page == Page::Archive {
+            app.reset_confirmation = Some(app.session.connection().clone());
+            render(&app, "reset-dialog");
+            app.reset_confirmation = None;
+        }
     }
     app.menu_open = true;
     render(&app, "gear");

@@ -687,3 +687,140 @@ fn archive_capture_stops_on_failed_macro_reply_without_export_or_setter() {
     assert_eq!(message, "macro read failed");
     assert!(device.writes.is_empty());
 }
+
+const RESET_CAPTURE_EXCHANGES: usize = 18 + 1 + 4 + 6 + 50 * 4;
+
+fn advance_reset_reads(operation: &mut BrowserOperation, device: &mut Device, count: usize) {
+    for _ in 0..count {
+        let action = step(operation);
+        assert_eq!(action["kind"], "exchange");
+        assert_eq!(action["delay_ms"], 30);
+        let report: Vec<u8> = serde_json::from_value(action["report"].clone()).unwrap();
+        advance(operation, json!({"Ok": device.reply(&report)}));
+    }
+}
+
+fn factory_reset_result(
+    operation: &BrowserOperation,
+) -> Result<byakko_core::model::archive::NativeArchive, ApplyFailure> {
+    let action = step(operation);
+    assert_eq!(action["kind"], "complete");
+    let complete: Completion = serde_json::from_value(action["completion"].clone()).unwrap();
+    assert_eq!((complete.generation, complete.operation), (7, 9));
+    let CompletionPayload::FactoryReset(result) = complete.payload else {
+        panic!("wrong factory reset result");
+    };
+    result
+}
+
+#[test]
+fn factory_reset_backs_up_raw_configuration_before_one_checksummed_setter_with_settle() {
+    let mut device = Device::new();
+    device.base[8] = [0xfa, 0xfb, 0xfc, 0xfd];
+    device.function[0] = [0x81, 0x82, 0x83, 0x84];
+    device.lighting[63] = 0xa5;
+    device.picture[127] = [0x91, 0x92, 0x93];
+    device.macro_bytes[255] = 0xab;
+    let mut operation = make_operation(CommandPayload::FactoryReset);
+    advance_reset_reads(&mut operation, &mut device, RESET_CAPTURE_EXCHANGES);
+
+    let backup = step(&operation);
+    assert_eq!(backup["kind"], "backup");
+    assert_eq!(backup["record"]["feature"], "factory-reset");
+    assert_eq!(backup["record"]["generation"], 7);
+    assert_eq!(backup["record"]["operation"], 9);
+    assert_eq!(
+        backup["record"]["target"],
+        json!({"action":"factory-reset"})
+    );
+    let before = serde_json::from_value(backup["record"]["before"].clone()).unwrap();
+    let config = archive_adapter::decode(&before).unwrap();
+    assert_eq!(config.keymaps, device.snapshot());
+    assert_eq!(config.lighting.raw(), &device.lighting);
+    assert_eq!(
+        config.settings.raw_reply(0x86).unwrap(),
+        &device.settings[3]
+    );
+    assert_eq!(config.picture, device.picture);
+    assert_eq!(config.macros.len(), 50);
+    assert_eq!(config.macros[49], device.macro_bytes);
+
+    advance(&mut operation, json!({"Ok": null}));
+    let mut report = [0; 64];
+    report[0] = 0x02;
+    report[7] = 0xfd;
+    assert_eq!(
+        step(&operation),
+        json!({"kind":"write", "report":report.as_slice(), "before_ms":10, "after_ms":2000})
+    );
+    advance(&mut operation, json!({"Ok": null}));
+    assert_eq!(factory_reset_result(&operation).unwrap(), before);
+}
+
+#[test]
+fn factory_reset_backup_failure_terminates_before_any_setter() {
+    let mut device = Device::new();
+    let mut operation = make_operation(CommandPayload::FactoryReset);
+    advance_reset_reads(&mut operation, &mut device, RESET_CAPTURE_EXCHANGES);
+    assert_eq!(step(&operation)["kind"], "backup");
+    advance(
+        &mut operation,
+        json!({"Err":{"message":"storage failed","setterAttempted":false}}),
+    );
+    let failure = factory_reset_result(&operation).unwrap_err();
+    assert_eq!(failure.recovery, Recovery::NotAttempted);
+    assert!(failure.message.contains("storage failed"));
+}
+
+#[test]
+fn factory_reset_send_failures_terminate_without_retry_and_preserve_attempt_evidence() {
+    for (attempted, recovery) in [
+        (false, Recovery::NotAttempted),
+        (true, Recovery::Unverified),
+    ] {
+        let mut device = Device::new();
+        let mut operation = make_operation(CommandPayload::FactoryReset);
+        advance_reset_reads(&mut operation, &mut device, RESET_CAPTURE_EXCHANGES);
+        assert_eq!(step(&operation)["kind"], "backup");
+        advance(&mut operation, json!({"Ok": null}));
+        let write = step(&operation);
+        assert_eq!(write["kind"], "write");
+        assert_eq!(write["report"][0], 0x02);
+        advance(
+            &mut operation,
+            json!({"Err":{"message":"transport failed","setterAttempted":attempted}}),
+        );
+        let failure = factory_reset_result(&operation).unwrap_err();
+        assert_eq!(failure.recovery, recovery);
+        assert!(failure.message.contains("transport failed"));
+    }
+}
+
+#[test]
+fn factory_reset_capture_errors_terminate_without_backup_or_setter() {
+    for (successful_reads, opcode, response, message) in [
+        (
+            0,
+            0x80,
+            json!({"Ok":[0x80, 0, 1]}),
+            "Expected exactly 64 feature bytes",
+        ),
+        (
+            RESET_CAPTURE_EXCHANGES - 1,
+            0x8b,
+            json!({"Err":{"message":"macro read failed","setterAttempted":false}}),
+            "macro read failed",
+        ),
+    ] {
+        let mut device = Device::new();
+        let mut operation = make_operation(CommandPayload::FactoryReset);
+        advance_reset_reads(&mut operation, &mut device, successful_reads);
+        let exchange = step(&operation);
+        assert_eq!(exchange["kind"], "exchange");
+        assert_eq!(exchange["report"][0], opcode);
+        advance(&mut operation, response);
+        let failure = factory_reset_result(&operation).unwrap_err();
+        assert_eq!(failure.recovery, Recovery::NotAttempted);
+        assert_eq!(failure.message, message);
+    }
+}

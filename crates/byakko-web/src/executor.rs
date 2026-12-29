@@ -102,6 +102,7 @@ enum Plan {
     ReadKeymap,
     ReadLighting,
     ReadSettings,
+    FactoryReset(byakko_core::model::archive::NativeArchive),
     ReadArchive {
         stage: ArchiveStage,
         capture: ArchiveCapture,
@@ -790,6 +791,21 @@ impl BrowserOperation {
                             settings: capture.settings.expect("settings captured before macros"),
                         };
                         match archive_adapter::encode(&config) {
+                            Ok(archive)
+                                if matches!(self.command.payload, CommandPayload::FactoryReset) =>
+                            {
+                                self.backup(
+                                    "factory-reset",
+                                    json!(archive),
+                                    json!({"action":"factory-reset"}),
+                                );
+                                self.write(
+                                    protocol::factory_reset_report(),
+                                    protocol::RESET_BEFORE_MS,
+                                    protocol::RESET_SETTLE_MS,
+                                );
+                                self.plan = Plan::FactoryReset(archive);
+                            }
                             Ok(archive) => self.complete(CompletionPayload::Archive(
                                 FeatureResult::Read(Ok(archive)),
                             )),
@@ -820,10 +836,11 @@ impl BrowserOperation {
             | Plan::ReadPicture
             | Plan::ReadMacro { .. }
             | Plan::ReadCatalog { .. } => self.read_failed(error),
-            Plan::ApplyLighting { .. } | Plan::ApplyPicture { .. } => self.failed(
-                format!("Transport outcome is unknown: {error}; backup retained"),
-                Recovery::Unverified,
-            ),
+            Plan::FactoryReset(_) | Plan::ApplyLighting { .. } | Plan::ApplyPicture { .. } => self
+                .failed(
+                    format!("Transport outcome is unknown: {error}; backup retained"),
+                    Recovery::Unverified,
+                ),
             Plan::ApplyKeymap {
                 before,
                 target,
@@ -1020,6 +1037,7 @@ impl BrowserOperation {
             CommandPayload::Picture(_) => {
                 CompletionPayload::Picture(FeatureResult::Apply(Err(failure)))
             }
+            CommandPayload::FactoryReset => CompletionPayload::FactoryReset(Err(failure)),
             CommandPayload::Settings(_) => {
                 CompletionPayload::Settings(FeatureResult::Apply(Err(failure)))
             }
@@ -1032,6 +1050,10 @@ impl BrowserOperation {
 
     fn read_failed(&mut self, message: String) {
         let payload = match &self.command.payload {
+            CommandPayload::FactoryReset => CompletionPayload::FactoryReset(Err(ApplyFailure {
+                message,
+                recovery: Recovery::NotAttempted,
+            })),
             CommandPayload::Keymap(_) => {
                 CompletionPayload::Keymap(FeatureResult::Read(Err(message)))
             }
@@ -1106,7 +1128,7 @@ impl BrowserOperation {
                 self.plan = Plan::ReadSettings;
                 self.settings_read();
             }
-            CommandPayload::Archive(FeatureCommand::Read(())) => {
+            CommandPayload::FactoryReset | CommandPayload::Archive(FeatureCommand::Read(())) => {
                 self.plan = Plan::ReadArchive {
                     stage: ArchiveStage::Keymap,
                     capture: ArchiveCapture::default(),
@@ -1356,6 +1378,9 @@ impl BrowserOperation {
                 )))),
                 Err(error) => self.read_failed(error),
             },
+            Plan::FactoryReset(archive) => {
+                self.complete(CompletionPayload::FactoryReset(Ok(archive)))
+            }
             Plan::ReadArchive { stage, capture } => self.archive_stage_done(capture, stage),
             Plan::ReadPicture => {
                 let result = self

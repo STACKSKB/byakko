@@ -479,6 +479,154 @@ fn reset_key_stages_only_the_selected_base_position() {
 }
 
 #[test]
+fn factory_reset_dialog_can_be_cancelled_and_rejects_a_stale_connection() {
+    use super::notifications::{click_text, rendered_text};
+
+    let mut app = fixture();
+    let [diagnostics] = click_text(&app, "Diagnostics").try_into().unwrap();
+    assert!(matches!(diagnostics, Message::Page(Page::Archive)));
+    let _ = app.update(diagnostics);
+
+    let original_connection = app.session.connection().clone();
+    let baseline = app.session.keymap().baseline().unwrap().clone();
+    let [request] = click_text(&app, "Factory reset").try_into().unwrap();
+    assert!(matches!(request, Message::RequestFactoryReset));
+    let _ = app.update(request.clone());
+    assert_eq!(app.reset_confirmation.as_ref(), Some(&original_connection));
+    assert!(!app.session.busy());
+    assert_eq!(app.session.keymap().baseline(), Some(&baseline));
+    assert!(
+        rendered_text(&app)
+            .iter()
+            .any(|label| label == "Factory reset this Nia87?")
+    );
+
+    let [cancel] = click_text(&app, "Cancel").try_into().unwrap();
+    assert!(matches!(cancel, Message::CancelFactoryReset));
+    let _ = app.update(cancel);
+    assert!(app.reset_confirmation.is_none());
+    assert!(!app.session.busy());
+    assert_eq!(app.session.connection(), &original_connection);
+    assert_eq!(app.session.keymap().baseline(), Some(&baseline));
+
+    let _ = app.update(request);
+    let [confirm] = click_text(&app, "Reset keyboard").try_into().unwrap();
+    assert!(matches!(confirm, Message::ConfirmFactoryReset));
+
+    // Simulate a new verified connection while the old confirmation is visible.
+    let generation = app.session.connect().unwrap();
+    let command = app.session.read().unwrap();
+    let outcome = app.session.accept(
+        command.map(|_| CompletionPayload::Keymap(FeatureResult::Read(Ok(baseline.clone())))),
+    );
+    assert_eq!(outcome, Outcome::Loaded);
+    assert!(
+        app.can_reset(),
+        "the new connection must otherwise allow reset"
+    );
+
+    let _ = app.update(confirm);
+    assert!(app.reset_confirmation.is_none());
+    assert!(!app.session.busy());
+    assert_eq!(
+        app.session.connection(),
+        &Connection::Connected { generation }
+    );
+    assert_eq!(app.session.keymap().baseline(), Some(&baseline));
+}
+
+#[test]
+fn factory_reset_is_unavailable_with_a_draft_and_keeps_the_edit() {
+    use super::notifications::click_text;
+
+    let mut app = fixture();
+    let _ = app.update(Message::Keys(keymap::Message::StagePreset));
+    assert!(app.session.keymap().dirty());
+    let draft = app.session.keymap().draft().unwrap().clone();
+    let _ = app.update(Message::Page(Page::Archive));
+    assert!(click_text(&app, "Factory reset").is_empty());
+    let _ = app.update(Message::RequestFactoryReset);
+    let _ = app.update(Message::ConfirmFactoryReset);
+    assert!(app.reset_confirmation.is_none());
+    assert!(!app.session.busy());
+    assert_eq!(app.session.keymap().draft(), Some(&draft));
+}
+
+#[test]
+fn reset_key_stages_verified_fn_defaults_and_rejects_protected_escape() {
+    use super::notifications::{click_text, rendered_text};
+
+    let mut app = fixture();
+    let mut baseline = app.session.keymap().baseline().unwrap().clone();
+    for assignments in baseline.bindings.values_mut() {
+        for action in assignments.values_mut() {
+            *action = Action::Disabled;
+        }
+    }
+    let mut function = vec![[0; 4]; 128];
+    function[0] = [0, 0, 0x29, 0];
+    function[12] = [0, 0, 4, 0];
+    let fn_bindings = baseline.bindings.get_mut("fn").unwrap();
+    fn_bindings.insert("slot-000".into(), Action::Key(0x29));
+    fn_bindings.insert("slot-012".into(), Action::Key(4));
+    baseline.revision = serde_json::to_vec(&serde_json::json!({
+        "format_version": 1,
+        "firmware": 0x0100,
+        "profile": 0,
+        "base": vec![[0; 4]; 128],
+        "function": function,
+    }))
+    .unwrap();
+    let command = app.session.read().unwrap();
+    let outcome = app.session.accept(
+        command.map(|_| CompletionPayload::Keymap(FeatureResult::Read(Ok(baseline.clone())))),
+    );
+    assert_eq!(outcome, Outcome::Loaded);
+
+    let _ = app.update(Message::Keys(keymap::Message::Layer("fn".into())));
+    let _ = app.update(Message::Keys(keymap::Message::Key("slot-012".into())));
+    let [reset] = click_text(&app, "Reset key").try_into().unwrap();
+    assert!(matches!(reset, Message::Keys(keymap::Message::ResetKey)));
+    let _ = app.update(reset);
+    let changes = app.session.keymap().changes();
+    assert_eq!(
+        changes,
+        [Change {
+            layer: "fn".into(),
+            key: "slot-012".into(),
+            action: Action::Named {
+                id: "nia87:03007000".into(),
+            },
+        }]
+    );
+    let draft = app.session.keymap().draft().unwrap().clone();
+    assert_eq!(app.session.keymap().baseline(), Some(&baseline));
+    assert!(!app.session.busy());
+
+    let _ = app.update(Message::Keys(keymap::Message::Key("slot-000".into())));
+    assert!(!rendered_text(&app).iter().any(|text| text == "Reset key"));
+    let _ = app.update(Message::Keys(keymap::Message::ResetKey));
+    assert_eq!(app.session.keymap().draft(), Some(&draft));
+    assert!(!app.session.busy());
+
+    let _ = app.update(Message::Keys(keymap::Message::Pane(
+        keymap::Pane::TypingPreset,
+    )));
+    let _ = app.update(Message::Revert);
+    let [stage] = click_text(&app, "Stage Fn defaults").try_into().unwrap();
+    let _ = app.update(stage);
+    let changes = app.session.keymap().changes();
+    assert_eq!(changes.len(), 12);
+    assert!(
+        changes
+            .iter()
+            .all(|change| change.layer == "fn" && change.key != "slot-000")
+    );
+    assert_eq!(app.session.keymap().baseline(), Some(&baseline));
+    assert!(!app.session.busy());
+}
+
+#[test]
 fn nia87_stage_stays_fixed_across_workflows() {
     for (w, h) in [
         (1440, 900),

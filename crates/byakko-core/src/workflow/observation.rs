@@ -16,6 +16,12 @@ pub struct Observation {
 }
 
 impl Observation {
+    /// The reset worker has already waited for the keyboard to settle. Merge
+    /// any onboard notification received while the command was running.
+    pub fn after_factory_reset(&mut self, session: &Session) {
+        self.receive(DeviceChange::Configuration, 0, session);
+        self.due = None;
+    }
     /// `now_ms` is elapsed milliseconds from the caller's monotonic clock.
     pub fn receive(&mut self, change: DeviceChange, now_ms: u64, session: &Session) {
         let mut features = match change {

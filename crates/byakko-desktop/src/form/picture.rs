@@ -8,6 +8,7 @@ use byakko_core::{
     model::picture::{Content, Edit, Snapshot},
 };
 use byakko_devices::nia87::looks::Look;
+use byakko_devices::storage::gallery::SavedLook;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -158,6 +159,34 @@ impl Form {
     pub fn display_colors(&self, editor: &Editor<PictureRules>) -> Colors {
         self.preview_colors(editor)
             .unwrap_or_else(|| editor.draft().cloned().unwrap_or_default())
+    }
+
+    pub fn saved_look(&self, editor: &Editor<PictureRules>) -> Result<SavedLook, String> {
+        let colors = if self.has_preview() {
+            self.preview_colors(editor)
+                .ok_or("Read colors again before saving this preview.")?
+        } else {
+            editor.draft().cloned().ok_or("Read colors first.")?
+        };
+        Ok(SavedLook {
+            colors,
+            brush: self.brush,
+            random_color: self.random_color,
+        })
+    }
+
+    pub fn preview_saved_look(
+        &mut self,
+        look: SavedLook,
+        editor: &Editor<PictureRules>,
+    ) -> Result<(), String> {
+        if self.has_preview() {
+            return Err("Apply or revert the current preview first.".into());
+        }
+        self.preview_frame(None, look.colors, editor)?;
+        self.brush = look.brush;
+        self.random_color = look.random_color;
+        Ok(())
     }
 
     fn exact_capability_map(editor: &Editor<PictureRules>, colors: &Colors) -> bool {

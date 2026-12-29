@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { node, button } from "./widgets.mjs";
 import { createJsonDialog } from "./json-dialog.mjs";
-export function createDiagnosticsForm({doc, win, runtime}) {
+export function createDiagnosticsForm({doc, win, runtime, hasPreview, confirmDiscard}) {
   const archiveDialog = createJsonDialog({doc, win, title: "Native diagnostic archive",
     description: "Review or copy the exact captured JSON before requesting a download. This view cannot restore an archive.",
     label: "Native archive JSON", filename: "byakko-native-archive.json",
@@ -31,6 +31,23 @@ export function createDiagnosticsForm({doc, win, runtime}) {
     }, !archive.canExport));
     card.append(controls);
     panel.append(card);
+    const reset = node(doc, "div", undefined, "card");
+    const enabled = archive.canFactoryReset && !hasPreview();
+    reset.append(node(doc, "h3", "Factory reset"),
+      node(doc, "p", enabled ? "Reset the Nia87 after saving a backup in this browser." :
+        "Read the keyboard and finish pending edits or previews first.", "muted"),
+      button(doc, "Factory reset", async () => {
+        const target = runtime.identity();
+        const confirmed = await confirmDiscard({
+          title: "Factory reset this Nia87?",
+          description: "This can erase key assignments, macros, lighting and settings. Byakko saves a local backup first, including only the active lighting picture. There is no automatic restore. Local galleries stay intact. Keep the keyboard connected.",
+          cancelLabel: "Cancel", confirmLabel: "Reset keyboard"
+        });
+        if (!confirmed || !runtime.isCurrent(target) || hasPreview()) return;
+        runtime.announce("Backing up the keyboard and sending reset. Keep the keyboard connected.");
+        await runtime.intent({type:"factoryReset", generation:target.generation});
+      }, !enabled, "danger"));
+    panel.append(reset);
   }
 
   return { render, dialog: archiveDialog.dialog };

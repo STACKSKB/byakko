@@ -1,6 +1,7 @@
 //! Stable per-user GUI data location. No current-directory fallback.
 pub mod appearance;
 pub mod capture;
+pub mod gallery;
 pub mod json;
 pub mod labels;
 pub mod macros;

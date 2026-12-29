@@ -17,6 +17,20 @@ the keyboard. It does not silently put backups in a temporary directory.
 Automatic GUI transaction backups go in the `backups` subdirectory.
 Macro import/export uses the path entered in its file field.
 
+## Galleries and reset backups
+
+Named Nia87 key presets and saved lighting frames share
+`galleries/nia87/gallery.json` under the data directory. The gallery is local
+to the OS user. A second window must reload after a conflicting edit. The
+browser keeps separate galleries and backups in IndexedDB for the current
+site and browser profile. Clearing site data removes those copies.
+
+Factory reset requires a successful backup first. The desktop writes
+`backups/before-factory-reset-<stamp>.json`. The web client commits a
+`factory-reset` record under **Backups**. These files can contain personal
+key assignments and recorded macros. Keep them private. Only the selected
+lighting picture is captured. See [reset scope](nia87-parity.md#reset-scope-and-evidence).
+
 ## Diagnostics
 
 For Music Follow or Screen Follow issues, reproduce the problem, stop Follow

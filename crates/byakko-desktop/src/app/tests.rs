@@ -1,5 +1,6 @@
 use super::*;
 mod diagnostics;
+mod gallery;
 mod looks;
 mod macros_workspace;
 mod navigation;

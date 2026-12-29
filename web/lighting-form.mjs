@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { node, button, field, choice, number, actions, range, hex, rgb } from "./widgets.mjs";
 import { createHostForm } from "./host-form.mjs";
+import { createGallery } from "./gallery.mjs";
 
-export function createLightingForm({ doc, win, runtime, codec, redraw, navigate, confirmDiscard }) {
+export function createLightingForm({ doc, win, runtime, codec, storage, redraw, navigate, confirmDiscard }) {
   const host = createHostForm({ doc, win, runtime, redraw, navigate });
+  const gallery = createGallery({doc, storage, kind: "lighting", heading: "Lighting gallery", item: "look",
+    saveLabel: "Save displayed colors", selectLabel: "Preview saved look", redraw, confirmDelete: confirmDiscard});
   let showHostLighting = false, paintColor = "#ffffff", paintMode = "Inspect";
   let randomColor = false;
   const looks = { id: null, image: null, corrections: {}, replace: false, target: null, connection: null, notice: "", applying: false };
@@ -251,6 +254,32 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
     }, disabled));
   }
 
+  function renderGallery(parent, view) {
+    const ready = view => armed(view) && !view.busy && !looks.applying && !stale(view);
+    gallery.render(parent, {
+      canSave: ready(view),
+      canSelect: ready(view) && !looks.id,
+      snapshot: () => {
+        const current = runtime.view;
+        if (!ready(current)) throw new Error("Load the selected layer before saving colors.");
+        const colors = looks.id ? previewMap(current) : pictureValues(current);
+        if (!colors) throw new Error("Load the selected layer before saving colors.");
+        return {colors: structuredClone(colors), paintColor, randomColor};
+      },
+      select: entry => {
+        const current = runtime.view;
+        if (!ready(current) || looks.id) throw new Error("Load the selected layer and close any existing preview.");
+        const look = entry.value;
+        if (!completeMap(look, current) || !/^#[\da-f]{6}$/i.test(look.paintColor) || typeof look.randomColor !== "boolean")
+          throw new Error("This look does not match this keyboard.");
+        paintColor = look.paintColor;
+        randomColor = look.randomColor;
+        selectLook(`saved:${entry.id}`, {name: entry.name, colors: look.colors});
+      },
+      thumbnail: look => thumbnail({colors: completeMap(look, view)}, view),
+    });
+  }
+
   function brushColor() {
     return randomColor ? Array.from({length: 3}, () => Math.floor(Math.random() * 256)) : rgb(paintColor);
   }
@@ -343,7 +372,10 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
       random.addEventListener("change", () => { randomColor = random.checked; });
       randomLabel.prepend(random);
       colors.append(randomLabel);
-      if (view.picture.capabilities.backend_id === "nia87") pngControls(colors, view);
+      if (view.picture.capabilities.backend_id === "nia87") {
+        renderGallery(colors, view);
+        pngControls(colors, view);
+      }
       if (!looks.id) colors.append(actions(doc, pictureEditor, "picture", input => runtime.intent(input), { auto: true }));
       panel.append(colors);
     }
@@ -356,5 +388,5 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
     } else if (looks.notice) panel.append(node(doc, "p", looks.notice, "muted lux-status"));
   }
 
-  return { render, renderMode, keyboardState, paintKey, destroy: () => host.destroy(), stopHost: () => host.stop() };
+  return { render, renderMode, keyboardState, paintKey, hasPreview: () => Boolean(looks.id), destroy: () => host.destroy(), stopHost: () => host.stop() };
 }

@@ -32,6 +32,12 @@ export function createRuntime({ codec, hid, storage, now, wait, prepareHost, win
       noticeError = true;
       notice = hostFailureMessage(response.outcome.detail);
     }
+    else if (response.outcome?.kind === "factoryResetFailed") {
+      const failure = response.outcome.detail;
+      noticeError = true;
+      notice = failure.recovery === "NotAttempted" ? `Reset was not sent. ${failure.message}`
+        : `Reset status unknown. Read or reconnect before editing. ${failure.message}`;
+    }
     else if (response.outcome?.kind === "archiveCaptureFailed") {
       noticeError = true;
       notice = "Diagnostic capture failed. Retry Capture.";
@@ -66,6 +72,7 @@ export function createRuntime({ codec, hid, storage, now, wait, prepareHost, win
         settingsSaved: "Settings saved (read back).",
         assignmentSucceeded: assignmentSuccessMessage(response.outcome?.detail),
         archiveCaptured: "Diagnostic archive captured.",
+        factoryResetSent: "Reset sent. Refreshing the keyboard. The pre-reset capture is available in Diagnostics.",
       };
       if (saved[response.outcome?.kind]) { noticeError = false; notice = saved[response.outcome.kind]; }
     }
@@ -95,7 +102,7 @@ export function createRuntime({ codec, hid, storage, now, wait, prepareHost, win
     let last = null;
     while (command) {
       if (!executor) throw new Error("No selected keyboard is connected.");
-      const write = Boolean(Object.values(command.payload)[0]?.Apply);
+      const write = command.payload === "FactoryReset" || Boolean(Object.values(command.payload)[0]?.Apply);
       if (write) writes++;
       changed(true);
       try {

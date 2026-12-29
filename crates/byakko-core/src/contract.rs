@@ -78,6 +78,8 @@ impl<S> FeatureResult<S> {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CommandPayload {
+    /// Capture and durably back up this device, then send one reset request.
+    FactoryReset,
     Keymap(FeatureCommand<State, Vec<Change>>),
     Macro(FeatureCommand<crate::model::macros::Snapshot, crate::model::macros::Program, String>),
     Lighting(FeatureCommand<crate::model::lighting::Snapshot, crate::model::lighting::Setting>),
@@ -96,6 +98,8 @@ pub enum CommandPayload {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CompletionPayload {
+    /// Success carries the pre-reset capture, not proof of factory contents.
+    FactoryReset(Result<crate::model::archive::NativeArchive, ApplyFailure>),
     Keymap(FeatureResult<State>),
     Macro {
         slot: String,

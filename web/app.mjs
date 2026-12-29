@@ -29,12 +29,12 @@ export function mount(root, {codec, hid, storage, now = () => performance.now(),
   });
   let tab = "keymap", renderedTarget = null, layer = runtime.view.descriptor.layers[0]?.id, key = runtime.view.descriptor.keys[0]?.id;
   const recorder = createRecorder({doc, win, runtime, now, redraw: render});
-  const keymap = createKeymapForm({doc, win, runtime, redraw: render});
-  const settings = createSettingsForm({doc, runtime});
   const discard = createDiscardDialog({doc, win});
+  const keymap = createKeymapForm({doc, win, runtime, storage, redraw: render, confirmDiscard: discard.confirm});
+  const settings = createSettingsForm({doc, runtime});
   const macros = createMacroForm({doc, win, runtime, storage, recorder, redraw: render, navigate, confirmDiscard: discard.confirm});
-  const lighting = createLightingForm({doc, win, codec, runtime, redraw: render, navigate, confirmDiscard: discard.confirm});
-  const diagnostics = createDiagnosticsForm({doc, win, runtime});
+  const lighting = createLightingForm({doc, win, codec, runtime, storage, redraw: render, navigate, confirmDiscard: discard.confirm});
+  const diagnostics = createDiagnosticsForm({doc, win, runtime, hasPreview: lighting.hasPreview, confirmDiscard: discard.confirm});
   const backups = createBackups({doc, win, storage, runtime});
   const board = createKeyboard({doc, redraw: render,
     selectLayer: selected => { layer = selected; render(); }, selectKey: selected => { key = selected; }});

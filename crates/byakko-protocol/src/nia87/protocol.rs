@@ -8,6 +8,18 @@ use crate::rongyuan::{report, yc500::matrix::Yc500MatrixGeometry};
 pub type Matrix = Vec<[u8; 4]>;
 
 const REPORT_LEN: usize = report::REPORT_LEN;
+
+/// Driver 2.1.97, selected Nia87 USB and receiver reset handlers.
+/// The host report ID and the receiver selection are transport framing.
+pub fn factory_reset_report() -> [u8; REPORT_LEN] {
+    let mut report = [0; REPORT_LEN];
+    report[0] = 0x02;
+    // The vendor helper adds BIT7 (checksum type 0) after the UI command.
+    report::set_bit7_checksum(&mut report);
+    report
+}
+pub const RESET_BEFORE_MS: u32 = 10;
+pub const RESET_SETTLE_MS: u32 = 2_000;
 const READ_PAGES: usize = 8;
 #[cfg(test)]
 const WRITE_PAGES: usize = 9;

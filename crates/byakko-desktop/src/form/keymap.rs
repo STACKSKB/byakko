@@ -10,6 +10,7 @@ pub enum Message {
     Pane(Pane),
     ChoosePreset(PresetChoice),
     StagePreset,
+    StageFnDefaults,
     Layer(String),
     Key(String),
     Catalog(catalog::Message),
@@ -34,6 +35,7 @@ pub enum Intent {
     Edit(Change),
     Scroll(catalog::Scroll),
     Preset(PresetChoice),
+    FnDefaults,
 }
 
 pub struct Form {
@@ -67,9 +69,9 @@ impl Form {
             .get(&self.layer)?
             .get(self.selected.as_deref()?)
     }
-    pub fn key_default(&self, descriptor: &Descriptor) -> Option<Change> {
+    pub fn key_default(&self, session: &byakko_core::session::Session) -> Option<Change> {
         let (layer, key) = self.target()?;
-        byakko_devices::nia87::base_key_default(descriptor, layer, key)
+        byakko_devices::nia87::key_default(session, layer, key)
     }
     pub fn sync_shortcut(&mut self, editor: &Editor<KeymapRules>) {
         let action = editor
@@ -89,12 +91,14 @@ impl Form {
     pub fn update(
         &mut self,
         message: Message,
-        editor: &Editor<KeymapRules>,
+        session: &byakko_core::session::Session,
     ) -> Result<Option<Intent>, String> {
+        let editor = session.keymap();
         let descriptor = editor.rules().descriptor();
         match message {
             Message::Pane(pane) => self.pane = pane,
             Message::ChoosePreset(preset) => self.preset = preset,
+            Message::StageFnDefaults => return Ok(Some(Intent::FnDefaults)),
             Message::StagePreset => return Ok(Some(Intent::Preset(self.preset))),
             Message::Layer(layer) => {
                 self.layer = layer;
@@ -110,7 +114,7 @@ impl Form {
                 }
                 match self.catalog.update(message, &descriptor.actions)? {
                     Some(catalog::Intent::Assign(index)) => {
-                        return self.update(Message::Assign(index), editor);
+                        return self.update(Message::Assign(index), session);
                     }
                     Some(catalog::Intent::Scroll(scroll)) => {
                         return Ok(Some(Intent::Scroll(scroll)));
@@ -129,8 +133,8 @@ impl Form {
             }
             Message::ResetKey => {
                 let change = self
-                    .key_default(descriptor)
-                    .ok_or("Choose an editable base key")?;
+                    .key_default(session)
+                    .ok_or("Choose an editable key with a known factory assignment")?;
                 return Ok(Some(Intent::Edit(change)));
             }
             Message::Assign(index) => {

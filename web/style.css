@@ -435,6 +435,11 @@ button.nav-item:hover:not(:disabled) { background: var(--nav-hover); }
 .lux-look-options, .lux-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .lux-status { min-height: 18px; color: var(--muted); font-size: 12px; }
 .lux-gallery :is(button,input):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.saved-gallery { min-width: 0; padding: 12px 0; margin: 12px 0; border-block: 1px solid var(--rule); }
+.saved-gallery :is(input,select) { width: min(100%, 320px); }
+.saved-gallery > .lux-map { display: block; width: min(100%, 180px); height: 56px; margin-bottom: 8px; }
+.saved-gallery > form { margin-top: 8px; }
+.saved-gallery .gallery-notice { margin: 8px 0 0; overflow-wrap: anywhere; }
 .panel-macros > .macro-target { flex: none; position: relative; bottom: auto; display: flex; align-items: center; flex-wrap: wrap; gap: 5px 9px; min-height: 69px; margin: 0 -20px; padding: 7px 20px; background: var(--canvas); border-top: 1px solid var(--rule); }
 .panel-macros > .macro-target p { flex: 1 0 100%; margin: 0; color: var(--ink); font-size: 12px; }
 .panel-macros > .macro-target .field { display: flex; flex-direction: row; align-items: center; width: auto; min-width: 0; margin: 0; gap: 6px; }

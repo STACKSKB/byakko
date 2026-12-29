@@ -63,7 +63,7 @@ pub fn view<'a>(
         text(format!(" · {}", form.layer)).size(style.type_scale.body),
     ]
     .spacing(style.spacing.xs);
-    if let Some(default) = form.key_default(descriptor) {
+    if let Some(default) = form.key_default(session) {
         toolbar = toolbar.push(
             button("Reset key").on_press_maybe(
                 (editable && form.selected_action(editor) != Some(&default.action))
@@ -94,7 +94,18 @@ pub fn view<'a>(
         );
     }
     if form.pane == Pane::TypingPreset {
-        detail = detail.push(
+        let built_in = if form.layer == "fn" {
+            column![
+                text("Factory Fn assignments"),
+                button("Stage Fn defaults").on_press_maybe(
+                    (editable
+                        && idle
+                        && !editor.dirty()
+                        && byakko_devices::nia87::firmware_summary(session).is_some())
+                    .then_some(Message::Keys(keymap::Message::StageFnDefaults)),
+                )
+            ]
+        } else {
             column![
                 text("Typing layout"),
                 row![
@@ -119,9 +130,23 @@ pub fn view<'a>(
                 button("Stage typing preset").on_press_maybe(
                     (editable && form.layer == "base")
                         .then_some(Message::Keys(keymap::Message::StagePreset)),
-                ),
+                )
+            ]
+        };
+        detail = detail.push(
+            column![
+                built_in.spacing(style.spacing.s),
                 text("Local key preset · Base and Fn"),
                 text("Keeps macro bindings, reserved keys and unknown assignments unchanged."),
+                super::files::gallery(
+                    names,
+                    files::GalleryKind::Configuration,
+                    editable,
+                    editable && !editor.dirty(),
+                    idle,
+                    style,
+                )
+                .map(Message::Files),
                 crate::widget::controls::text_input("Key preset JSON path", &names.preset_path)
                     .on_input_maybe(
                         idle.then_some(|path| Message::Files(files::Message::PresetPath(path)))

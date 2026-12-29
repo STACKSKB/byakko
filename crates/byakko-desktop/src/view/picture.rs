@@ -20,16 +20,18 @@ use iced::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn png_controls<'a>(
-    path: &'a str,
+    files: &'a crate::form::files::Form,
     preview: bool,
     idle: bool,
     style: &'a UiStyle,
 ) -> Element<'a, crate::form::files::Message> {
-    use crate::form::files::{Message as File, Operation};
+    use crate::form::files::{GalleryKind, Message as File, Operation};
     use crate::widget::controls::text_input;
     column![
+        super::files::gallery(files, GalleryKind::Lighting, true, !preview, idle, style),
         text("Static PNG · Sample key centers or save the displayed colors to a new file."),
-        text_input("PNG file path", path).on_input_maybe(idle.then_some(File::PicturePath)),
+        text_input("PNG file path", &files.picture_path)
+            .on_input_maybe(idle.then_some(File::PicturePath)),
         row![
             button("Preview PNG").on_press_maybe(
                 (idle && !preview).then_some(File::Begin(Operation::ImportPicture))

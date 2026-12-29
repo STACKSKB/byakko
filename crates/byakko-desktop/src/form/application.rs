@@ -37,6 +37,9 @@ pub enum Message {
     #[cfg(target_os = "linux")]
     KeyboardAccessFinished(Result<String, String>),
     ChooseTransport(String),
+    RequestFactoryReset,
+    ConfirmFactoryReset,
+    CancelFactoryReset,
     ConfirmTransportSwitch,
     CancelTransportSwitch,
     ObserveDevice(Instant),

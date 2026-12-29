@@ -7,6 +7,58 @@ use super::{
     snapshot_on_device, write_binding, write_lighting_report, write_macro_bytes,
 };
 use byakko_core::contract::{ApplyFailure, Recovery};
+use byakko_core::model::archive::NativeArchive;
+use byakko_protocol::nia87::{archive_adapter, protocol};
+
+/// A reset has no reversible setter. Capture on the same locked handle and do
+/// not submit the command until the full before-image has been persisted.
+pub(super) fn factory_reset(
+    selection: Selection<'_>,
+    backup_dir: &std::path::Path,
+) -> ApplyResult<NativeArchive> {
+    let session = Session::open_for_write(selection)?;
+    let device = session.device();
+    let config =
+        capture_configuration_on_device(selection, device, |_, _| {}).map_err(not_attempted)?;
+    let archive = archive_adapter::encode(&config).map_err(not_attempted)?;
+    reset_with_backup(
+        archive,
+        backup_dir,
+        |report| {
+            std::thread::sleep(std::time::Duration::from_millis(
+                protocol::RESET_BEFORE_MS.into(),
+            ));
+            device.send_setter(report)
+        },
+        std::thread::sleep,
+    )
+}
+
+fn reset_with_backup(
+    archive: NativeArchive,
+    directory: &std::path::Path,
+    send: impl FnOnce(&[u8; 65]) -> Result<()>,
+    settle: impl FnOnce(std::time::Duration),
+) -> ApplyResult<NativeArchive> {
+    let backup = save_encoded_backup(directory, "before-factory-reset", &archive.bytes)
+        .map_err(|e| not_attempted(format!("Could not save the pre-reset backup. {e}")))?;
+    let mut report = [0; 65];
+    report[1..].copy_from_slice(&protocol::factory_reset_report());
+    let result = send(&report);
+    if let Err(error) = &result
+        && no_logical_setter_sent(error.as_ref())
+    {
+        return Err(not_attempted(error));
+    }
+    settle(std::time::Duration::from_millis(u64::from(
+        protocol::RESET_SETTLE_MS,
+    )));
+    result.map_err(|error| ApplyFailure {
+        message: format!("{error}. Pre-reset backup: {}", backup.path().display()),
+        recovery: Recovery::Unverified,
+    })?;
+    Ok(archive)
+}
 
 #[derive(Debug)]
 enum RecoveryResult {
@@ -488,5 +540,160 @@ mod evidence_tests {
             retain_readback(&missing_parent, &actual)
                 .starts_with("could not save mismatched readback to ")
         );
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::{archive_adapter, reset_with_backup};
+    use byakko_core::{contract::Recovery, model::archive::NativeArchive};
+    use std::{
+        cell::Cell,
+        fs,
+        path::{Path, PathBuf},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+
+    fn scratch_directory() -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("byakko-reset-test-{}-{stamp}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        directory
+    }
+
+    fn archive() -> NativeArchive {
+        let mut original = crate::nia87::configuration::tests::example();
+        original.keymaps.function[0] = [0x0a, 0x0d, 0, 0];
+        original.keymaps.base[91] = [0, 0, 0x48, 0];
+        original.picture[91] = [9, 47, 81];
+        archive_adapter::encode(&original).unwrap()
+    }
+
+    fn saved_backup(directory: &Path, expected: &NativeArchive) -> PathBuf {
+        let mut files = fs::read_dir(directory).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        assert!(files.next().is_none());
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("before-factory-reset-")
+        );
+        assert_eq!(fs::read(&path).unwrap(), expected.bytes);
+        path
+    }
+
+    #[test]
+    fn persists_exact_before_image_then_sends_once_and_waits() {
+        let directory = scratch_directory();
+        let original = archive();
+        let sent = Cell::new(false);
+        let settled = Cell::new(false);
+        let returned = reset_with_backup(
+            original.clone(),
+            &directory,
+            |report| {
+                saved_backup(&directory, &original);
+                let mut expected = [0; 65];
+                expected[1] = 0x02;
+                expected[8] = 0xfd;
+                assert_eq!(report, &expected);
+                assert!(!sent.replace(true));
+                Ok(())
+            },
+            |delay| {
+                assert!(sent.get());
+                assert!(!settled.replace(true));
+                assert_eq!(delay, Duration::from_secs(2));
+            },
+        )
+        .unwrap();
+        assert!(settled.get());
+        assert_eq!(returned, original);
+        fs::remove_file(saved_backup(&directory, &original)).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn backup_failure_prevents_reset_and_settle() {
+        let directory = scratch_directory();
+        let blocker = directory.join("regular-file");
+        fs::write(&blocker, b"existing file").unwrap();
+        let error = reset_with_backup(
+            archive(),
+            &blocker,
+            |_| panic!("must persist the before-image before sending a reset"),
+            |_| panic!("must send a reset before settling"),
+        )
+        .unwrap_err();
+        assert_eq!(error.recovery, Recovery::NotAttempted);
+        assert!(
+            error
+                .message
+                .contains("Could not save the pre-reset backup")
+        );
+        assert_eq!(fs::read(&blocker).unwrap(), b"existing file");
+        fs::remove_file(blocker).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn uncertain_send_waits_and_keeps_the_before_image_without_retrying() {
+        let directory = scratch_directory();
+        let original = archive();
+        let sent = Cell::new(false);
+        let settled = Cell::new(false);
+        let error = reset_with_backup(
+            original.clone(),
+            &directory,
+            |_| {
+                assert!(!sent.replace(true));
+                Err("feature send failed after submission".into())
+            },
+            |delay| {
+                assert!(sent.get());
+                assert!(!settled.replace(true));
+                assert_eq!(delay, Duration::from_secs(2));
+            },
+        )
+        .unwrap_err();
+        let backup_path = saved_backup(&directory, &original);
+        assert!(settled.get());
+        assert_eq!(error.recovery, Recovery::Unverified);
+        assert!(
+            error
+                .message
+                .contains("feature send failed after submission")
+        );
+        assert!(error.message.contains(&backup_path.display().to_string()));
+        fs::remove_file(backup_path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn receiver_rejection_before_submission_does_not_settle() {
+        use super::super::transport::SetterNotAttempted;
+        use byakko_protocol::nia87::receiver::RelayError;
+
+        let directory = scratch_directory();
+        let original = archive();
+        let error = reset_with_backup(
+            original.clone(),
+            &directory,
+            |_| {
+                Err(Box::new(SetterNotAttempted::new(
+                    RelayError::KeyboardOffline.into(),
+                )))
+            },
+            |_| panic!("an offline receiver did not submit a reset"),
+        )
+        .unwrap_err();
+        assert_eq!(error.recovery, Recovery::NotAttempted);
+        fs::remove_file(saved_backup(&directory, &original)).unwrap();
+        fs::remove_dir(directory).unwrap();
     }
 }

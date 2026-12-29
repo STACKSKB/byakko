@@ -1,4 +1,6 @@
 //! File paths and local names are frontend input, never device configuration.
+use byakko_devices::storage::gallery::Catalog;
+pub use byakko_devices::storage::gallery::Kind as GalleryKind;
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
@@ -12,6 +14,45 @@ pub enum Operation {
     SaveLabels,
     ExportArchive,
     ExportReport,
+    Gallery(GalleryOperation),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GalleryOperation {
+    Load,
+    Save(GalleryKind),
+    Stage(GalleryKind),
+    Rename(GalleryKind),
+    Delete(GalleryKind),
+}
+
+#[derive(Clone, Debug)]
+pub enum GalleryMessage {
+    Toggle,
+    Name(String),
+    Select(String),
+    AskDelete,
+    CancelDelete,
+}
+
+#[derive(Default)]
+pub struct GalleryForm {
+    pub expanded: bool,
+    pub name: String,
+    pub selected: Option<String>,
+    pub deleting: Option<String>,
+}
+
+impl GalleryForm {
+    pub fn select(&mut self, name: Option<String>) {
+        if let Some(name) = &name {
+            self.name = name.clone();
+        } else {
+            self.name.clear();
+        }
+        self.selected = name;
+        self.deleting = None;
+    }
 }
 
 #[cfg(test)]
@@ -57,6 +98,7 @@ pub enum Message {
     PresetPath(String),
     ArchivePath(String),
     Name(String),
+    Gallery(GalleryKind, GalleryMessage),
     Begin(Operation),
     Capture,
 }
@@ -70,12 +112,30 @@ pub struct Form {
     pub archive_path: String,
     pub saved_capture: Option<std::path::PathBuf>,
     pub saved_report: Option<std::path::PathBuf>,
+    pub(crate) gallery_available: bool,
+    pub(crate) gallery: Option<Catalog>,
+    pub(crate) gallery_error: Option<String>,
+    pub(crate) configurations: GalleryForm,
+    pub(crate) looks: GalleryForm,
     pub(crate) names: BTreeMap<String, String>,
     pub(crate) saved_names: BTreeMap<String, String>,
     pub(crate) bindings: BTreeMap<String, String>,
 }
 
 impl Form {
+    pub fn gallery_form(&self, kind: GalleryKind) -> &GalleryForm {
+        match kind {
+            GalleryKind::Configuration => &self.configurations,
+            GalleryKind::Lighting => &self.looks,
+        }
+    }
+    pub fn gallery_form_mut(&mut self, kind: GalleryKind) -> &mut GalleryForm {
+        match kind {
+            GalleryKind::Configuration => &mut self.configurations,
+            GalleryKind::Lighting => &mut self.looks,
+        }
+    }
+
     /// Binding actions identify slots through advertised metadata, not wire indices.
     pub fn assignment_name<'a>(
         &'a self,

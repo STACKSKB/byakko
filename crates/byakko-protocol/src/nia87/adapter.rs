@@ -2,10 +2,11 @@
 use super::{actions, board, layout};
 use byakko_core::{
     model::keymap::{
-        Action, ActionCategory, ActionChoice, Change, Descriptor, Layer, PhysicalKey,
+        Action, ActionCategory, ActionChoice, Bindings, Change, Descriptor, Layer, PhysicalKey,
         ShortcutCapabilities, State, UsageChoice,
     },
-    validation::keymap::{validate_changes, validate_state},
+    session::{Connection, Session},
+    validation::keymap::{validate_changes, validate_edit, validate_state},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -51,7 +52,93 @@ pub fn base_key_default(descriptor: &Descriptor, layer: &str, key: &str) -> Opti
         key: key.into(),
         action: Action::Key(usage),
     };
-    byakko_core::validation::keymap::validate_edit(descriptor, &change).ok()?;
+    validate_edit(descriptor, &change).ok()?;
+    Some(change)
+}
+
+/// Stage the factory binding of a visible, editable key.
+pub fn key_default(session: &Session, layer: &str, key: &str) -> Option<Change> {
+    let descriptor = session.descriptor();
+    if layer != LAYERS[1] {
+        return base_key_default(descriptor, layer, key);
+    }
+    let identity = verified_identity(session)?;
+    fn_key_default(descriptor, identity, key)
+}
+
+/// Project factory bindings for both layers once the current keymap is loaded.
+pub fn key_defaults(session: &Session) -> Bindings {
+    let Some(identity) = verified_identity(session) else {
+        return Bindings::new();
+    };
+    let descriptor = session.descriptor();
+    let mut defaults = Bindings::new();
+    for key in descriptor.keys.iter().filter(|key| key.visible) {
+        for change in [
+            base_key_default(descriptor, LAYERS[0], &key.id),
+            fn_key_default(descriptor, identity, &key.id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            defaults
+                .entry(change.layer)
+                .or_default()
+                .insert(change.key, change.action);
+        }
+    }
+    defaults
+}
+
+/// Use the same staging rules as other presets, including retaining macro
+/// references and unknown assignments already present on the keyboard.
+pub fn stage_fn_defaults(session: &mut Session) -> Result<(), String> {
+    let mut bindings = key_defaults(session);
+    bindings.remove(LAYERS[0]);
+    if bindings.is_empty() {
+        return Err("Read a supported Nia87 keymap before staging Fn defaults".into());
+    }
+    let preset =
+        byakko_core::editor::keymap_presets::KeyPreset::capture(session.descriptor(), &bindings)?;
+    session.stage_key_preset(preset)
+}
+
+fn fn_key_default(
+    descriptor: &Descriptor,
+    identity: board::FirmwareProfile,
+    key: &str,
+) -> Option<Change> {
+    // The eight Fn pages after the observed physical factory reset matched
+    // the initial stock 0x0100/profile 0 capture. See onboard-observation-20260927.md.
+    if identity.firmware != 0x0100 || identity.profile != 0 {
+        return None;
+    }
+    let usage = descriptor
+        .keys
+        .iter()
+        .find(|entry| entry.id == key && entry.visible)?
+        .position?;
+    let raw = match usage {
+        0x3a => [3, 0, 0x70, 0],    // F1: Display Brightness Down
+        0x3b => [3, 0, 0x6f, 0],    // F2: Display Brightness Up
+        0x3c => [0, 0, 0xe3, 0x2b], // F3: Win+Tab
+        0x3d => [0, 0, 0xe3, 0x08], // F4: Win+E
+        0x3e => [3, 0, 0x8a, 1],    // F5: Email
+        0x3f => [3, 0, 0x23, 2],    // F6: Browser Home
+        0x40 => [3, 0, 0xb6, 0],    // F7: Previous Track
+        0x41 => [3, 0, 0xcd, 0],    // F8: Play/Pause
+        0x42 => [3, 0, 0xb5, 0],    // F9: Next Track
+        0x43 => [3, 0, 0xe2, 0],    // F10: Mute
+        0x44 => [3, 0, 0xea, 0],    // F11: Volume Down
+        0x45 => [3, 0, 0xe9, 0],    // F12: Volume Up
+        _ => [0; 4],
+    };
+    let change = Change {
+        layer: LAYERS[1].into(),
+        key: key.into(),
+        action: action_from_raw(raw),
+    };
+    validate_edit(descriptor, &change).ok()?;
     Some(change)
 }
 
@@ -302,20 +389,23 @@ pub fn revision_snapshot(state: &State) -> Result<Snapshot, String> {
     Ok(snapshot)
 }
 
-/// Only identify a board from a verified keymap for the current connection.
-pub fn firmware_summary(session: &byakko_core::session::Session) -> Option<String> {
+fn verified_identity(session: &Session) -> Option<board::FirmwareProfile> {
     if session.descriptor().backend_id != BACKEND_ID
-        || !matches!(
-            session.connection(),
-            byakko_core::session::Connection::Connected { .. }
-        )
+        || !matches!(session.connection(), Connection::Connected { .. })
         || session.keymap().status() != &byakko_core::editor::Status::Ready
     {
         return None;
     }
-    let id = revision_snapshot(session.keymap().baseline()?)
-        .ok()?
-        .identity();
+    Some(
+        revision_snapshot(session.keymap().baseline()?)
+            .ok()?
+            .identity(),
+    )
+}
+
+/// Only identify a board from a verified keymap for the current connection.
+pub fn firmware_summary(session: &Session) -> Option<String> {
+    let id = verified_identity(session)?;
     Some(format!(
         "Nia87 · Firmware 0x{:04X} · Profile {}",
         id.firmware, id.profile
@@ -417,6 +507,67 @@ mod tests {
             assert_eq!(draft_snapshot(&state, &[change]).unwrap(), after);
         }
         assert!(base_key_default(&descriptor, "base", "missing").is_none());
+    }
+
+    #[test]
+    fn fn_reset_stages_factory_bytes_and_preserves_protected_slots() {
+        use byakko_core::{
+            contract::{CommandPayload, CompletionPayload, FeatureCommand, FeatureResult},
+            session::Outcome,
+        };
+
+        let mut session = Session::new(descriptor()).unwrap();
+        let pause = key_id(91);
+        assert!(key_default(&session, "base", &pause).is_some());
+        assert!(key_default(&session, "fn", &pause).is_none());
+        assert!(key_defaults(&session).is_empty());
+        session.connect().unwrap();
+        assert!(key_default(&session, "fn", &pause).is_none());
+
+        let before = snapshot();
+        let read = session.read().unwrap();
+        let completion =
+            read.map(|_| CompletionPayload::Keymap(FeatureResult::Read(from_snapshot(&before))));
+        assert_eq!(session.accept(completion), Outcome::Loaded);
+
+        let defaults = key_defaults(&session);
+        assert_eq!(defaults["base"].len(), 86);
+        assert_eq!(defaults["fn"].len(), 66);
+        for slot in board::FN_SYSTEM_SLOTS.into_iter().chain([10, 75, 126]) {
+            let key = key_id(slot);
+            assert!(key_default(&session, "fn", &key).is_none());
+            assert!(!defaults["fn"].contains_key(&key));
+        }
+        let factory_bindings = [
+            (12, [3, 0, 112, 0]),
+            (18, [3, 0, 111, 0]),
+            (24, [0, 0, 227, 43]),
+            (30, [0, 0, 227, 8]),
+            (36, [3, 0, 138, 1]),
+            (42, [3, 0, 35, 2]),
+            (48, [3, 0, 182, 0]),
+            (54, [3, 0, 205, 0]),
+            (60, [3, 0, 181, 0]),
+            (66, [3, 0, 226, 0]),
+            (72, [3, 0, 234, 0]),
+            (78, [3, 0, 233, 0]),
+            (91, [0; 4]),
+        ];
+        let mut after = before.clone();
+        for (slot, raw) in factory_bindings {
+            let key = key_id(slot);
+            let change = key_default(&session, "fn", &key).unwrap();
+            assert_eq!(defaults["fn"][&key], change.action);
+            session.edit(change).unwrap();
+            after.function[slot] = raw;
+        }
+        let CommandPayload::Keymap(FeatureCommand::Apply { expected, desired }) =
+            session.save().unwrap().payload
+        else {
+            panic!("Expected a staged keymap write");
+        };
+        assert_eq!(desired.len(), factory_bindings.len());
+        assert_eq!(draft_snapshot(&expected, &desired).unwrap(), after);
     }
 
     #[test]

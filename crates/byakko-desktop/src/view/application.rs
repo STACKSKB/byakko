@@ -51,6 +51,9 @@ pub struct View<'a> {
     )>,
     pub can_choose_transport: bool,
     pub confirm_transport_switch: bool,
+    pub confirm_reset: bool,
+    pub can_reset: bool,
+    pub bluetooth: bool,
     pub keys: &'a keymap::Form,
     pub macros: &'a macros::Form,
     pub lighting: &'a lighting::Form,
@@ -158,8 +161,11 @@ pub fn view<'a>(input: View<'a>) -> Element<'a, Message> {
     .height(Fill)
     .into();
     let confirm_close = input.closing == Closing::ConfirmDiscard;
-    let blocked =
-        input.menu_open || input.appearance.open || confirm_close || input.confirm_transport_switch;
+    let blocked = input.menu_open
+        || input.appearance.open
+        || confirm_close
+        || input.confirm_transport_switch
+        || input.confirm_reset;
     let base = crate::widget::tester_capture::capture(
         base,
         !blocked && input.page == Page::Tester && input.tester.active(),
@@ -194,6 +200,14 @@ pub fn view<'a>(input: View<'a>) -> Element<'a, Message> {
             Message::Discard,
             "Discard & close",
         )
+    } else if input.confirm_reset {
+        (
+            "Factory reset this Nia87?",
+            "This can erase key assignments, macros, lighting and settings. Byakko saves a local backup first, including only the active lighting picture. There is no automatic restore. Local galleries stay intact. Keep the keyboard connected.",
+            Message::CancelFactoryReset,
+            Message::ConfirmFactoryReset,
+            "Reset keyboard",
+        )
     } else if input.confirm_transport_switch {
         (
             "Discard changes and switch connections?",
@@ -210,7 +224,12 @@ pub fn view<'a>(input: View<'a>) -> Element<'a, Message> {
             text(title).size(input.style.type_scale.section_title),
             text(detail),
             row![
-                button("Keep editing").on_press(keep),
+                button(if input.confirm_reset {
+                    "Cancel"
+                } else {
+                    "Keep editing"
+                })
+                .on_press(keep),
                 button(label).on_press(discard)
             ]
             .spacing(input.style.spacing.m)
@@ -498,15 +517,41 @@ fn workspace<'a>(input: View<'a>, wide: bool, size: iced::Size) -> Element<'a, M
                 None => text("Settings are unavailable for this keyboard.").into(),
             },
             Page::Archive => match input.session.archive() {
-                Some(capture) => view::archive::view(
-                    input.files,
-                    capture,
-                    idle,
-                    matches!(input.session.connection(), Connection::Connected { .. }),
-                    byakko_devices::nia87::firmware_summary(input.session),
-                    input.style,
-                )
-                .map(Message::Files),
+                Some(capture) => {
+                    let body = view::archive::view(
+                        input.files,
+                        capture,
+                        idle,
+                        matches!(input.session.connection(), Connection::Connected { .. }),
+                        byakko_devices::nia87::firmware_summary(input.session),
+                        input.style,
+                    )
+                    .map(Message::Files);
+                    if input.session.descriptor().backend_id == "nia87" {
+                        let explanation = if input.bluetooth {
+                            "Connect with USB or 2.4 GHz to reset."
+                        } else if input.can_reset {
+                            "Erases onboard changes. A local backup is saved first."
+                        } else {
+                            "Read the keyboard and finish pending edits or previews first."
+                        };
+                        column![
+                            body,
+                            row![
+                                button("Factory reset").on_press_maybe(
+                                    input.can_reset.then_some(Message::RequestFactoryReset)
+                                ),
+                                text(explanation).size(13)
+                            ]
+                            .spacing(input.style.spacing.m)
+                            .align_y(iced::Alignment::Center)
+                        ]
+                        .spacing(input.style.spacing.s)
+                        .into()
+                    } else {
+                        body
+                    }
+                }
                 None => text("Diagnostic capture is unavailable for this keyboard.").into(),
             },
             Page::Keys | Page::Macros | Page::Tester => unreachable!("handled workspace"),
@@ -967,7 +1012,7 @@ fn lighting_workspace<'a>(input: View<'a>) -> Element<'a, Message> {
             {
                 detail = detail.push(
                     view::picture::png_controls(
-                        &input.files.picture_path,
+                        input.files,
                         input.picture.has_preview(),
                         idle,
                         input.style,

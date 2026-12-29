@@ -58,7 +58,14 @@ and pointer reports.
 Key assignments and macros have explicit save controls. Lighting and settings
 changes save automatically after a short delay. Per-key RGB starts by selecting
 and loading a layer; apply pending colors before switching layers. Before-image
-backups and local macro names use the [normal-user data directory](docs/local-storage.md).
+backups, galleries and local macro names use the [normal-user data directory](docs/local-storage.md).
+
+Save named key presets and per-key lighting looks locally. Restore one Fn
+assignment or stage the editable Fn defaults for review. **Diagnostics**
+offers a [factory reset](docs/nia87-parity.md#reset-scope-and-evidence)
+over USB and 2.4 GHz. It can erase onboard changes. A backup is required
+and captures only the active lighting picture. Whole-archive restore is
+unavailable in the UI.
 
 ## Alpha limits
 

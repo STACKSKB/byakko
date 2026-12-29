@@ -409,6 +409,9 @@ impl DeviceCall<'_> {
 
     fn dispatch(&mut self, command: &Command) -> Completion {
         let payload = match &command.payload {
+            CommandPayload::FactoryReset => CompletionPayload::FactoryReset(
+                self.apply(|device, backup| device.factory_reset(backup)),
+            ),
             CommandPayload::Keymap(request) => self.feature(
                 request,
                 |d, ()| d.read(),
@@ -468,6 +471,9 @@ impl DeviceCall<'_> {
 
 fn invalidates_catalog(payload: &CompletionPayload) -> bool {
     match payload {
+        CompletionPayload::FactoryReset(result) => {
+            !matches!(result, Err(e) if e.recovery == Recovery::NotAttempted)
+        }
         // A successful macro write changes a scanned slot. A rejected macro
         // apply leaves the catalog intact, like every other pre-command reject.
         CompletionPayload::Macro { result, .. } => result.setter_may_have_run(),

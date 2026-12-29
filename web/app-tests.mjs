@@ -5,6 +5,7 @@ import { createDiscardDialog } from "./discard-dialog.mjs";
 import { mount } from "./app.mjs";
 import { ReceiverDevice, TestDevice, TestStore } from "./test-device.mjs";
 import { galleryTests } from "./lighting-gallery-tests.mjs";
+import { BackupStore } from "./storage.mjs";
 await codec.default();
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -388,6 +389,26 @@ const tests = [
     button(h.root, "Save").click(); await until(() => !h.app.view.busy && !h.app.view.keymap.dirty);
     assert(sends() === beforeReset + 1 && h.root.querySelector('button.key[aria-label="A"]'), "Base key was not restored");
   }],
+  ["Fn reset stages the verified factory assignment without changing protected positions", async h => {
+    button(h.root, "Keymap").click();
+    button(h.root.querySelector('[aria-label="Keyboard layer"]'), "Fn").click();
+    h.root.querySelector('button.key[aria-label^="F1 ·"],button.key[aria-label="F1"]').click();
+    const calls = h.device.calls.length;
+    button(h.root, "Reset key").click();
+    const {keymap, keyDefaults} = h.app.view;
+    assert(keymap.dirty && JSON.stringify(keymap.draft.fn["slot-012"]) === JSON.stringify(keyDefaults.fn["slot-012"]), "Wrong F1 default");
+    assert(!keyDefaults.fn["slot-000"] && h.device.calls.length === calls, "Reset staged a protected key or sent an early report");
+    button(h.root, "Save").click();
+    await until(() => !h.app.view.busy && !h.app.view.keymap.dirty);
+    assert(h.device.fn.slice(48,52).join() === "3,0,112,0" && h.device.fn[2] === 41, "Incorrect Fn readback");
+    button(h.root, "Presets").click();
+    const before = h.device.calls.length;
+    button(h.root, "Stage Fn defaults").click();
+    const staged = h.app.view.keymap.draft;
+    assert(h.app.view.keymap.dirty && staged.fn["slot-000"].Key === 41, "Fn preset did not preserve reserved keys");
+    assert(Object.entries(keyDefaults.fn).every(([slot, value]) => JSON.stringify(staged.fn[slot]) === JSON.stringify(value)), "Incomplete defaults");
+    assert(h.device.calls.length === before && JSON.stringify(staged.base) === JSON.stringify(keymap.draft.base), "Staging changed Base or sent a report");
+  }],
   ["shortcut tab stages one selected key before saving", async h => {
     button(h.root, "Keymap").click();
     h.root.querySelector('button.key[aria-label="A"]').click();
@@ -417,6 +438,98 @@ const tests = [
     await until(() => h.app.view.keymap.dirty);
     assert(["base","fn"].every(layer => h.app.view.keymap.draft[layer]["slot-009"].Key === 104), "Missing staged F13");
     assert(!h.device.calls.some(call => call.kind === "send" && call.report[0] === 0x13), "Import wrote before Save");
+  }],
+  ["key preset gallery keeps a draft snapshot, renames, stages and confirms removal", async h => {
+    button(h.root, "Keymap").click();
+    button(h.root, "Presets").click();
+    const gallery = () => h.root.querySelector(".saved-gallery");
+    await until(() => gallery()?.textContent.includes("No saved presets"));
+    for (const layer of ["base", "fn"]) {
+      assert((await h.app.intent({type:"edit", feature:"keymap", change:{layer, key:"slot-009", action:{Key:104}}})).ok,
+        "Could not stage assignments to capture");
+    }
+    const before = h.device.calls.length;
+    const save = h.storage.addGalleryEntry.bind(h.storage);
+    h.storage.addGalleryEntry = async () => { throw new Error("Synthetic storage failure"); };
+    button(gallery(), "Save current assignments").click();
+    await until(() => gallery()?.querySelector("form"));
+    const name = fieldControl(gallery(), "Name");
+    name.value = "My mapping"; name.dispatchEvent(new Event("input", {bubbles:true}));
+    button(gallery(), "Save preset").click();
+    await until(() => gallery().querySelector("[role=alert]")?.textContent.includes("Synthetic storage failure"));
+    assert(fieldControl(gallery(), "Name").value === "My mapping", "A failed save lost the name");
+    h.storage.addGalleryEntry = save;
+    await h.app.intent({type:"revert", feature:"keymap"});
+    button(gallery(), "Save preset").click();
+    await until(() => gallery().querySelector("select")?.selectedOptions[0]?.textContent === "My mapping");
+    button(gallery(), "Rename").click();
+    const rename = fieldControl(gallery(), "Name");
+    rename.value = "Work mapping"; rename.dispatchEvent(new Event("input", {bubbles:true}));
+    button(gallery(), "Save name").click();
+    await until(() => gallery().querySelector("select")?.selectedOptions[0]?.textContent === "Work mapping");
+    button(gallery(), "Stage saved preset").click();
+    await until(() => h.app.view.keymap.dirty && !gallery().querySelector("select").disabled);
+    assert(["base", "fn"].every(layer => h.app.view.keymap.draft[layer]["slot-009"].Key === 104),
+      "The saved document lost its Base or Fn assignments");
+    assert([...gallery().querySelectorAll("button")].find(item => item.textContent === "Stage saved preset").disabled,
+      "A saved preset could replace pending assignments");
+
+    button(gallery(), "Delete").click();
+    button(h.root.querySelector("dialog[open]"), "Cancel").click();
+    await until(() => !gallery().querySelector("select").disabled);
+    assert((await h.storage.galleryEntries("keys")).length === 1, "Cancelled removal deleted the mapping");
+    button(gallery(), "Delete").click();
+    button(h.root.querySelector("dialog[open]"), "Delete").click();
+    await until(() => gallery().textContent.includes("No saved presets"));
+    assert(h.app.view.keymap.dirty, "Removing the entry discarded the staged assignments");
+    assert(h.device.calls.length === before, "Gallery management sent a device request");
+  }],
+  ["version-three IndexedDB reopens gallery records and preserves version-two stores", async () => {
+    const databaseName = `byakko-gallery-test-${crypto.randomUUID()}`;
+    const databases = [];
+    const fixtureFactory = {open(_, version) {
+      const request = indexedDB.open(databaseName, version);
+      request.addEventListener("success", () => databases.push(request.result));
+      return request;
+    }};
+    const device = {vendorId: 0x3151, productId: 0x4015, productName: "Fixture"};
+    try {
+      await new Promise((resolve, reject) => {
+        const request = fixtureFactory.open("byakko", 2);
+        request.onupgradeneeded = () => {
+          const backups = request.result.createObjectStore("backups", {keyPath:"id", autoIncrement:true});
+          backups.add({record:{feature:"settings"}});
+          const names = request.result.createObjectStore("macroNames", {keyPath:"id"});
+          names.put({...device, id:"fixture", slot:"slot-1", name:"My macro"});
+        };
+        request.onsuccess = () => { request.result.close(); resolve(); };
+        request.onerror = () => reject(request.error);
+      });
+      const first = new BackupStore(fixtureFactory);
+      const preset = await first.addGalleryEntry("keys", "Home", {assignments: []});
+      await first.addGalleryEntry("lighting", "Blue", {key: [0, 0, 255]});
+      await first.renameGalleryEntry(preset.id, "Work");
+      const collision = await first.addGalleryEntry("keys", "work", {}).then(() => null, error => error);
+      assert(collision?.message.includes("already"), "Duplicate preset name was accepted");
+      const reopened = new BackupStore(fixtureFactory);
+      const keys = await reopened.galleryEntries("keys");
+      assert(keys.length === 1 && keys[0].name === "Work" && keys[0].value.assignments.length === 0,
+        "A different storage connection did not see the renamed preset");
+      assert((await reopened.galleryEntries("lighting"))[0]?.name === "Blue", "Gallery types were mixed");
+      assert((await reopened.all())[0]?.record.feature === "settings", "The upgrade lost existing backups");
+      assert((await reopened.macroNames(device))["slot-1"] === "My macro", "The upgrade lost existing macro names");
+      await reopened.deleteGalleryEntry(preset.id);
+      assert(!await first.renameGalleryEntry(preset.id, "Old name"), "A stale rename recreated a deleted record");
+      assert(!(await first.galleryEntries("keys")).length, "Removal did not commit");
+    } finally {
+      for (const database of databases) database.close();
+      await new Promise((resolve, reject) => {
+        const request = indexedDB.deleteDatabase(databaseName);
+        request.onsuccess = resolve;
+        request.onerror = () => reject(request.error);
+        request.onblocked = () => reject(new Error("Fixture database stayed open"));
+      });
+    }
   }],
   ["typing preset stages Base letter keys before saving", async h => {
     button(h.root, "Keymap").click();
@@ -513,6 +626,24 @@ const tests = [
       assert(JSON.stringify([...h.device.keyboard.lighting]) === JSON.stringify(original), `Failed to restore after ${id}`);
     }
   }, ReceiverDevice],
+  ...[TestDevice, ReceiverDevice].map(Device => [`factory reset backs up, sends once and refreshes on ${Device.name}`, async h => {
+    button(h.root, "Diagnostics").click();
+    const keyboard = h.device.keyboard ?? h.device;
+    const sends = () => keyboard.calls.filter(call => call.kind === "send" && call.report[0] === 2);
+    const initial = keyboard.calls.length;
+    button(h.root, "Factory reset").click();
+    button(h.root.querySelector("dialog[open]"), "Cancel").click(); await tick();
+    assert(initial === keyboard.calls.length && !h.storage.records.length, "Cancelled reset touched device or storage");
+    keyboard.beforeSend = report => {
+      if (report[0] === 2) assert(h.storage.records.at(-1)?.record.feature === "factory-reset", "Reset before backup");
+    };
+    button(h.root, "Factory reset").click();
+    button(h.root.querySelector("dialog[open]"), "Reset keyboard").click();
+    await until(() => h.app.view.archive.capturedBytes && !h.app.view.observation.queued && !h.app.view.busy);
+    assert(sends().length === 1 && h.storage.records.length === 1, "Wrong reset or backup count");
+    assert(h.storage.records[0].record.before.bytes.length === h.app.view.archive.capturedBytes, "Backup missing");
+    assert(JSON.stringify(h.app.view.keymap.draft.fn["slot-012"]) === JSON.stringify(h.app.view.keyDefaults.fn["slot-012"]), "Stale Fn map after reset");
+  }, Device]),
   ["diagnostic controls capture and show exact archive JSON", async h => {
     button(h.root, "Diagnostics").click();
     assert(h.root.textContent.includes("Nia87 · Firmware 0x0100 · Profile 0"), "Missing cached firmware details");
@@ -609,7 +740,10 @@ const tests = [
       discard.dialog.dispatchEvent(new Event("cancel", {cancelable:true}));
       assert(await cancelled === false, "Escape/cancel did not decline discard");
       discard.dialog.close(); await tick();
-      const confirmed = discard.confirm(); button(h.root, "Discard changes").click();
+      const confirmed = discard.confirm();
+      const second = discard.confirm({title:"Factory reset this Nia87?", confirmLabel:"Reset keyboard"});
+      button(h.root, "Discard changes").click();
+      assert(!await second, "A different action reused an open confirmation");
       assert(await confirmed === true, "Explicit discard did not accept");
     } finally { discard.destroy(); discard.dialog.remove(); }
   }],

@@ -28,6 +28,49 @@ function key(h, label) { return h.app.view.descriptor.keys.find(item => item.lab
 function boardColor(h, id) { return h.root.querySelector(`.keyboard .key[data-key="${id}"]`)?.style.getPropertyValue("--key-color"); }
 
 export const galleryTests = [
+  ["named artwork saves the visible colors and does not apply to a changed layer", async h => {
+    await ready(h);
+    const gallery = () => h.root.querySelector(".saved-gallery");
+    await until(() => gallery()?.textContent.includes("No saved looks"));
+    const w = key(h, "W"), original = h.app.view.lighting.editor.draft.option;
+    const frameWrites = () => h.device.calls.filter(call => call.kind === "send" && call.report[0] === 0x0c).length;
+    const before = frameWrites();
+    button(h.root, "Clear frame").click();
+    const random = () => [...h.root.querySelectorAll("label")].find(item => item.textContent === "Random color per key").querySelector("input");
+    random().click();
+    button(gallery(), "Save displayed colors").click();
+    await until(() => gallery().querySelector("form"));
+    const name = gallery().querySelector("input[type=text]");
+    name.value = "Lights out"; name.dispatchEvent(new Event("input", {bubbles:true}));
+    button(gallery(), "Save look").click();
+    await until(() => gallery().querySelector("select")?.selectedOptions[0]?.textContent === "Lights out");
+    button(h.root, "Revert preview").click(); button(h.root, "Discard changes").click();
+    await until(() => !h.root.querySelector(".lux-actions"));
+    assert(boardColor(h, w) !== "#000000", "Saving replaced the picture draft");
+    random().click();
+    button(gallery(), "Preview saved look").click();
+    await until(() => boardColor(h, w) === "#000000");
+    assert(random().checked, "Preview did not restore the random brush");
+    assert(!h.app.view.picture.editor.dirty && frameWrites() === before, "Preview changed or sent the picture draft");
+
+    const other = original === "1" ? "2" : "1";
+    const switched = await h.app.intent({type:"edit", feature:"lighting", change:{Option:other}});
+    assert(switched.ok, "Could not select a different per-key layer");
+    assert((await h.app.intent({type:"apply", feature:"lighting"})).ok, "Could not save the selected layer");
+    assert(h.root.textContent.includes("Return to the original layer or discard this preview."),
+      "The old preview was not marked stale");
+    assert([...h.root.querySelectorAll(".lux-actions button")].find(item => item.textContent === "Apply look").disabled,
+      "Stale artwork could apply to a different layer");
+    button(h.root, "Revert preview").click(); button(h.root, "Discard changes").click();
+    await until(() => !h.root.querySelector(".lux-actions"));
+    button(h.root, "Load selected layer").click();
+    await until(() => h.app.view.picture.editor.canEdit);
+    button(gallery(), "Preview saved look").click();
+    button(h.root, "Apply look").click();
+    await until(() => !h.root.querySelector(".lux-actions") && !h.app.view.busy);
+    assert(frameWrites() === before + 7 && boardColor(h, w) === "#000000",
+      "A fresh preview did not apply the stored colors explicitly to the selected layer");
+  }],
   ["imported PNG renders all colors and can be reverted without sending a frame", async h => {
     await ready(h);
     const colors = JSON.parse(codec.picture_looks(1,2,3)).find(item => item.id === "rainbow").colors;

@@ -44,6 +44,7 @@ pub enum Outcome {
     SettingsLoaded,
     SettingsSaved,
     ArchiveCaptured,
+    FactoryReset(Result<(), ApplyFailure>),
     ArchiveCaptureFailed(CaptureProblem),
     PicturePreparationFailed {
         lighting_applied: bool,
@@ -67,6 +68,7 @@ enum Direction {
 }
 #[derive(Clone, Eq, PartialEq)]
 enum Feature {
+    FactoryReset,
     Keymap,
     Macro { slot: String },
     Lighting,
@@ -154,6 +156,38 @@ impl Session {
     }
     pub fn archive(&self) -> Option<&Capture> {
         self.archive.as_ref()
+    }
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.keymap.dirty()
+            || self.macros().is_some_and(|editor| editor.dirty())
+            || self.lighting().is_some_and(|editor| editor.dirty())
+            || self.picture().is_some_and(|editor| editor.dirty())
+            || self.settings().is_some_and(|editor| editor.dirty())
+    }
+
+    pub fn check_factory_reset(&self) -> Result<(), String> {
+        self.idle()?;
+        self.connected()?;
+        if self.descriptor().backend_id != "nia87" || self.archive.is_none() {
+            return Err("Factory reset is unavailable for this keyboard".into());
+        }
+        if self.has_unsaved_changes() {
+            return Err("Save or revert edits before factory reset".into());
+        }
+        if self.keymap.status() != &Status::Ready || self.requires_manual_read() {
+            return Err("Read the keyboard before factory reset".into());
+        }
+        Ok(())
+    }
+
+    pub fn factory_reset(&mut self) -> Result<Command, String> {
+        self.check_factory_reset()?;
+        self.cancel_catalog();
+        self.begin(
+            Feature::FactoryReset,
+            Direction::Save,
+            CommandPayload::FactoryReset,
+        )
     }
     pub fn capture_archive(&mut self) -> Result<Command, String> {
         self.archive
@@ -465,7 +499,7 @@ impl Session {
                 recovery: Recovery::Unverified,
             };
             match &ticket.feature {
-                Feature::Archive => {}
+                Feature::Archive | Feature::FactoryReset => {}
                 Feature::Keymap => self.keymap.accept_apply(Err(failure)),
                 Feature::Lighting => {
                     if let Some(editor) = &mut self.lighting {
@@ -501,6 +535,11 @@ impl Session {
         self.pending = None;
         self.assignment = None;
         self.picture_preparation = None;
+        self.invalidate_configuration();
+        recording
+    }
+
+    fn invalidate_configuration(&mut self) {
         self.keymap.invalidate();
         if let Some(feature) = &mut self.macros {
             feature.invalidate();
@@ -517,7 +556,6 @@ impl Session {
         if let Some(library) = &mut self.macro_library {
             library.invalidate();
         }
-        recording
     }
     pub fn read(&mut self) -> Result<Command, String> {
         self.begin(
@@ -1057,7 +1095,7 @@ impl Session {
             Err(reason) => {
                 if matches!(direction, Direction::Save) {
                     match &feature {
-                        Feature::Archive => {}
+                        Feature::Archive | Feature::FactoryReset => {}
                         Feature::Keymap => self.keymap.cancel_apply(),
                         Feature::Lighting => {
                             if let Some(editor) = &mut self.lighting {
@@ -1109,7 +1147,20 @@ impl Session {
         if completion.generation != ticket.generation || completion.operation != ticket.operation {
             return Outcome::Ignored;
         }
-        let outcome = match (&ticket.feature, ticket.direction, completion.payload) {
+        let direction = ticket.direction;
+        let outcome = match (&ticket.feature, direction, completion.payload) {
+            (Feature::FactoryReset, Direction::Save, CompletionPayload::FactoryReset(result)) => {
+                if !matches!(&result, Err(failure) if failure.recovery == Recovery::NotAttempted) {
+                    self.invalidate_configuration();
+                }
+                Outcome::FactoryReset(result.and_then(|archive| {
+                    self.archive.as_mut().expect("reset requires capture support")
+                        .accept(Ok(archive)).map_err(|_| ApplyFailure {
+                            message: "Reset sent but the returned backup was invalid. Read the keyboard before editing.".into(),
+                            recovery: Recovery::Unverified,
+                        })
+                }))
+            }
             (
                 Feature::Archive,
                 Direction::Read,
@@ -1246,7 +1297,7 @@ impl Session {
             }
             _ => return Outcome::Ignored,
         };
-        if matches!(ticket.direction, Direction::Save) && matches!(outcome, Outcome::Failed(_)) {
+        if matches!(direction, Direction::Save) && matches!(outcome, Outcome::Failed(_)) {
             self.cancel_catalog();
         }
         self.pending = None;

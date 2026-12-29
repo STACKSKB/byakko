@@ -4,7 +4,9 @@ use byakko_core::model::{
     keymap::{Change, State},
     macros,
 };
-pub use byakko_protocol::nia87::adapter::{base_key_default, firmware_summary};
+pub use byakko_protocol::nia87::adapter::{
+    base_key_default, firmware_summary, key_default, stage_fn_defaults,
+};
 use byakko_protocol::nia87::adapter::{draft_snapshot, from_snapshot, revision_snapshot};
 use std::{collections::BTreeMap, path::Path};
 
@@ -173,6 +175,14 @@ impl crate::Device for BoundNia87Adapter {
 
     fn archive_capabilities(&self) -> Option<byakko_core::model::archive::ArchiveCapabilities> {
         Some(byakko_protocol::nia87::archive_adapter::capabilities())
+    }
+
+    fn factory_reset(
+        &mut self,
+        backup_dir: &Path,
+    ) -> Result<byakko_core::model::archive::NativeArchive, byakko_core::contract::ApplyFailure>
+    {
+        self.access_for_write()?.factory_reset(backup_dir)
     }
 
     fn capture_archive(&mut self) -> Result<byakko_core::model::archive::NativeArchive, String> {

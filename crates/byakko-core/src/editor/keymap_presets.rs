@@ -17,7 +17,7 @@ pub struct KeyPreset {
 const FORMAT: &str = "byakko-key-preset-v1";
 
 impl KeyPreset {
-    pub(crate) fn capture(descriptor: &Descriptor, draft: &Bindings) -> Result<Self, String> {
+    pub fn capture(descriptor: &Descriptor, draft: &Bindings) -> Result<Self, String> {
         let mut assignments = Vec::new();
         for (layer, bindings) in draft {
             for key in descriptor

@@ -57,7 +57,13 @@ impl BrowserSession {
     pub fn accept(&mut self, input: &str) -> String {
         let result = serde_json::from_str::<Completion>(input)
             .map_err(|error| error.to_string())
-            .map(|completion| outcome(self.session.accept(completion)));
+            .map(|completion| {
+                let accepted = self.session.accept(completion);
+                if matches!(accepted, Outcome::FactoryReset(Ok(()))) {
+                    self.observation.after_factory_reset(&self.session);
+                }
+                outcome(accepted)
+            });
         self.response(result)
     }
 
@@ -236,13 +242,17 @@ impl BrowserSession {
                     .stage_picture_snapshot(&parse_field(intent, "snapshot")?)?;
                 return Ok(ResultValue::done());
             }
+            "stageFnDefaults" => {
+                adapter::stage_fn_defaults(&mut self.session)?;
+                return Ok(ResultValue::done());
+            }
             "stageKeyDefault" => {
-                let change = adapter::base_key_default(
-                    self.session.descriptor(),
+                let change = adapter::key_default(
+                    &self.session,
                     required_str(intent, "layer")?,
                     required_str(intent, "key")?,
                 )
-                .ok_or("Choose an editable base key")?;
+                .ok_or("Choose an editable key with a known default")?;
                 self.session.edit(change)?;
                 return Ok(ResultValue::done());
             }
@@ -286,6 +296,13 @@ impl BrowserSession {
                 return Ok(ResultValue::done());
             }
             "discoverMacros" => self.session.request_macro_catalog()?,
+            "factoryReset" => {
+                let generation = required_u64(intent, "generation")?;
+                if self.session.connection() != &(Connection::Connected { generation }) {
+                    return Err("Connection changed. Review the keyboard before resetting.".into());
+                }
+                self.session.factory_reset()?
+            }
             "captureArchive" => self.session.capture_archive()?,
             "exportArchive" => {
                 if self.session.busy() || self.session.recording() || !self.session.host().is_idle()
@@ -433,6 +450,7 @@ impl BrowserSession {
                 "canRead": observation::can_observe(session),
             },
             "descriptor": session.descriptor(),
+            "keyDefaults": adapter::key_defaults(session),
             "keymap": feature_value(session.keymap(), can_read, can_edit, idle),
             "lighting": session.lighting().map(|editor| json!({
                 "editor": lighting_value(editor, can_read, can_edit, idle),
@@ -458,6 +476,7 @@ impl BrowserSession {
                     "status": status,
                     "capturedBytes": capture.captured().map(|archive| archive.bytes.len()),
                     "canCapture": can_read,
+                    "canFactoryReset": session.check_factory_reset().is_ok(),
                     "canExport": idle && capture.captured().is_some(),
                 })
             }),
@@ -553,6 +572,8 @@ fn outcome(outcome: Outcome) -> ResultValue {
         Outcome::PictureSaved => ("pictureSaved", None, Value::Null),
         Outcome::SettingsLoaded => ("settingsLoaded", None, Value::Null),
         Outcome::SettingsSaved => ("settingsSaved", None, Value::Null),
+        Outcome::FactoryReset(Ok(())) => ("factoryResetSent", None, Value::Null),
+        Outcome::FactoryReset(Err(failure)) => ("factoryResetFailed", None, json!(failure)),
         Outcome::ArchiveCaptured => ("archiveCaptured", None, Value::Null),
         Outcome::ArchiveCaptureFailed(problem) => {
             ("archiveCaptureFailed", None, json!(format!("{problem:?}")))
@@ -663,6 +684,65 @@ mod tests {
             "payload": {"Keymap": {"Read": {"Ok": state}}}
         });
         serde_json::from_str(&browser.accept(&completion.to_string())).unwrap()
+    }
+
+    #[test]
+    fn reset_requires_the_current_unedited_keyboard_and_correlated_result() {
+        let mut browser = BrowserSession::new().unwrap();
+        let loaded = load_keymap(&mut browser);
+        let generation = loaded["view"]["connection"]["generation"].as_u64().unwrap();
+        let reset = |generation| json!({"type":"factoryReset", "generation":generation});
+        assert_eq!(send(&mut browser, reset(generation + 1))["ok"], false);
+        let edit = send(
+            &mut browser,
+            json!({"type":"stageKeyDefault","layer":"base","key":"slot-004"}),
+        );
+        assert_eq!(edit["view"]["keymap"]["dirty"], true);
+        let before = browser.view();
+        assert_eq!(send(&mut browser, reset(generation))["ok"], false);
+        assert_eq!(browser.view(), before);
+        send(&mut browser, json!({"type":"revert","feature":"keymap"}));
+
+        let command = send(&mut browser, reset(generation))["command"].clone();
+        assert_eq!(command["payload"], "FactoryReset");
+        let mut reply = json!({"generation": generation + 1, "operation":command["operation"],
+            "payload":{"FactoryReset":{"Ok":archive_fixture()}}});
+        let pending = browser.view();
+        browser.accept(&reply.to_string());
+        assert_eq!(browser.view(), pending);
+        reply["generation"] = json!(generation);
+        let accepted: Value = serde_json::from_str(&browser.accept(&reply.to_string())).unwrap();
+        assert_eq!(accepted["outcome"]["kind"], "factoryResetSent");
+        assert_eq!(accepted["view"]["archive"]["canExport"], true);
+        assert_eq!(accepted["view"]["keymap"]["canEdit"], false);
+        assert_eq!(accepted["view"]["observation"]["queued"], true);
+        let refreshed = send(&mut browser, json!({"type":"observeNext","nowMs":0}));
+        assert!(refreshed["command"]["payload"]["Keymap"].is_object());
+        let reading = browser.view();
+        browser.accept(&reply.to_string());
+        assert_eq!(browser.view(), reading);
+    }
+
+    #[test]
+    fn reset_failure_only_keeps_verified_state_when_the_setter_was_not_attempted() {
+        for (recovery, retained) in [("NotAttempted", true), ("Unverified", false)] {
+            let mut browser = BrowserSession::new().unwrap();
+            let loaded = load_keymap(&mut browser);
+            let generation = &loaded["view"]["connection"]["generation"];
+            let command = send(
+                &mut browser,
+                json!({"type":"factoryReset","generation":generation}),
+            )["command"]
+                .clone();
+            let reply = json!({"generation":generation, "operation":command["operation"],
+                "payload":{"FactoryReset":{"Err":{"message":"interrupted","recovery":recovery}}}});
+            let result: Value = serde_json::from_str(&browser.accept(&reply.to_string())).unwrap();
+            assert_eq!(result["outcome"]["kind"], "factoryResetFailed");
+            assert_eq!(result["view"]["keymap"]["canEdit"], retained);
+            assert_eq!(result["view"]["archive"]["canFactoryReset"], retained);
+            assert_eq!(result["view"]["observation"]["queued"], false);
+            assert!(result["command"].is_null());
+        }
     }
 
     #[test]
