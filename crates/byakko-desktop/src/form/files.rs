@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 pub enum Operation {
     ImportMacro,
     ExportMacro,
+    ImportPicture,
+    ExportPicture,
     LoadLabels,
     SaveLabels,
     ExportArchive,
@@ -49,6 +51,7 @@ mod tests {
 pub enum Message {
     Toggle,
     MacroPath(String),
+    PicturePath(String),
     ArchivePath(String),
     Name(String),
     Begin(Operation),
@@ -59,6 +62,7 @@ pub enum Message {
 pub struct Form {
     pub expanded: bool,
     pub macro_path: String,
+    pub picture_path: String,
     pub archive_path: String,
     pub saved_capture: Option<std::path::PathBuf>,
     pub saved_report: Option<std::path::PathBuf>,

@@ -64,6 +64,28 @@ pub(crate) fn plan(
         .iter()
         .find(|mode| mode.id == mode_id)
         .ok_or("Host lighting mode is not advertised")?;
+    check_setting(mode, settings)?;
+    let setting = match (&mode.parameters, setting) {
+        (None, None) => None,
+        (None, Some(_)) => return Err("This host mode does not accept parameters".into()),
+        (Some(parameters), setting) => {
+            let setting = setting.unwrap_or_else(|| parameters.default.clone());
+            crate::validation::lighting::validate_parameters(&parameters.schema, &setting)?;
+            Some(setting)
+        }
+    };
+    Ok(Plan {
+        mode: mode.clone(),
+        setting,
+        expected: editor.baseline().ok_or("No lighting baseline")?.clone(),
+    })
+}
+
+/// Check the last verified toggle before asking the OS for a capture source.
+pub fn check_setting(
+    mode: &HostMode,
+    settings: Option<&Editor<SettingsRules>>,
+) -> Result<(), String> {
     if let Some(id) = &mode.requires_enabled_setting {
         let settings =
             settings.ok_or("Read and enable the required device setting before host lighting")?;
@@ -86,20 +108,7 @@ pub(crate) fn plan(
             ));
         }
     }
-    let setting = match (&mode.parameters, setting) {
-        (None, None) => None,
-        (None, Some(_)) => return Err("This host mode does not accept parameters".into()),
-        (Some(parameters), setting) => {
-            let setting = setting.unwrap_or_else(|| parameters.default.clone());
-            crate::validation::lighting::validate_parameters(&parameters.schema, &setting)?;
-            Some(setting)
-        }
-    };
-    Ok(Plan {
-        mode: mode.clone(),
-        setting,
-        expected: editor.baseline().ok_or("No lighting baseline")?.clone(),
-    })
+    Ok(())
 }
 impl State {
     pub fn phase(&self) -> Phase {

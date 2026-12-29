@@ -28,27 +28,27 @@ pub fn capabilities() -> Capabilities {
             },
             Field {
                 id: "auto_os".into(),
-                label: "Automatic OS mode".into(),
+                label: "Detect OS automatically".into(),
                 kind: Kind::Toggle,
             },
             Field {
                 id: "bluetooth_sleep".into(),
-                label: "Bluetooth sleep".into(),
+                label: "Bluetooth backlight off".into(),
                 kind: number(1, 60),
             },
             Field {
                 id: "radio_24_sleep".into(),
-                label: "2.4 GHz sleep".into(),
+                label: "2.4 GHz backlight off".into(),
                 kind: number(1, 60),
             },
             Field {
                 id: "bluetooth_deep_sleep".into(),
-                label: "Bluetooth deep sleep".into(),
+                label: "Bluetooth sleep".into(),
                 kind: number(10, 60),
             },
             Field {
                 id: "radio_24_deep_sleep".into(),
-                label: "2.4 GHz deep sleep".into(),
+                label: "2.4 GHz sleep".into(),
                 kind: number(10, 60),
             },
             Field {
@@ -235,6 +235,28 @@ mod tests {
         options[4] = 1;
         options[50] = 0xa5;
         native::Settings::decode(&debounce, &auto, &sleep, &options).unwrap()
+    }
+
+    #[test]
+    fn timer_labels_match_the_four_wire_positions_in_minutes() {
+        let Content::Editable(values) = project(&captured()).content else {
+            unreachable!()
+        };
+        let timers: Vec<_> = capabilities()
+            .fields
+            .into_iter()
+            .filter(|field| field.id.ends_with("sleep"))
+            .map(|field| (field.label, values[&field.id].clone()))
+            .collect();
+        assert_eq!(
+            timers,
+            [
+                ("Bluetooth backlight off".into(), Value::Number(2)),
+                ("2.4 GHz backlight off".into(), Value::Number(3)),
+                ("Bluetooth sleep".into(), Value::Number(10)),
+                ("2.4 GHz sleep".into(), Value::Number(15)),
+            ]
+        );
     }
 
     #[test]

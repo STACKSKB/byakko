@@ -23,6 +23,7 @@ pub enum Message {
     Paint(String),
     Mode(Mode),
     Brush([u8; 3]),
+    RandomColor(bool),
     Picker(Interaction),
     Preview(Look),
     ReplacePainted(bool),
@@ -33,8 +34,8 @@ pub enum Message {
 }
 
 struct Preview {
-    look: Look,
-    brush: [u8; 3],
+    look: Option<Look>,
+    colors: Colors,
     before: Colors,
     pin: Snapshot,
     corrections: BTreeMap<String, [u8; 3]>,
@@ -60,6 +61,7 @@ struct PictureContext {
 pub struct Form {
     pub(crate) selected: Option<String>,
     brush: Option<[u8; 3]>,
+    pub random_color: bool,
     gesture: Gesture,
     mode: Mode,
     // Track which keys were painted at each stage; the editor owns their colors.
@@ -119,7 +121,10 @@ impl Form {
         )
     }
     pub fn preview_look(&self) -> Option<Look> {
-        self.preview.as_ref().map(|p| p.look)
+        self.preview.as_ref().and_then(|p| p.look)
+    }
+    pub fn has_preview(&self) -> bool {
+        self.preview.is_some()
     }
     pub fn replacing_painted(&self) -> bool {
         self.preview.as_ref().is_some_and(|p| p.replace_painted)
@@ -175,7 +180,7 @@ impl Form {
         if !Self::pin_matches(preview, editor) {
             return None;
         }
-        let mut colors = preview.look.colors(preview.brush);
+        let mut colors = preview.colors.clone();
         if !Self::exact_capability_map(editor, &colors) {
             return None;
         }
@@ -200,10 +205,22 @@ impl Form {
         look: Look,
         editor: &Editor<PictureRules>,
     ) -> Result<(), String> {
+        self.preview_frame(
+            Some(look),
+            look.colors(self.brush.unwrap_or([255, 32, 96])),
+            editor,
+        )
+    }
+
+    pub fn preview_frame(
+        &mut self,
+        look: Option<Look>,
+        colors: Colors,
+        editor: &Editor<PictureRules>,
+    ) -> Result<(), String> {
         if editor.status() != &Status::Ready || editor.submitted().is_some() {
             return Err("Wait for colors to be ready".into());
         }
-        let colors = look.colors(self.brush.unwrap_or([255, 32, 96]));
         if !Self::exact_capability_map(editor, &colors) {
             return Err("This keyboard does not support this look".into());
         }
@@ -216,16 +233,22 @@ impl Form {
             if preview.state == PreviewState::Applying {
                 return Err("Wait for the look to finish applying".into());
             }
+            if matches!(look, None | Some(Look::Blank)) {
+                preview.corrections.clear();
+                preview.replace_painted = true;
+            } else if matches!(preview.look, None | Some(Look::Blank)) {
+                preview.replace_painted = false;
+            }
             preview.look = look;
-            preview.brush = self.brush.unwrap_or([255, 32, 96]);
+            preview.colors = colors;
         } else {
             self.preview = Some(Preview {
                 look,
-                brush: self.brush.unwrap_or([255, 32, 96]),
+                colors,
                 before: before.clone(),
                 pin: baseline.clone(),
                 corrections: BTreeMap::new(),
-                replace_painted: false,
+                replace_painted: matches!(look, None | Some(Look::Blank)),
                 state: PreviewState::Local,
             });
         }
@@ -357,7 +380,11 @@ impl Form {
                     return None;
                 }
                 self.selected = Some(key.clone());
-                let color = self.brush.or_else(|| editor.draft()?.get(&key).copied())?;
+                let color = if self.random_color {
+                    std::array::from_fn(|_| fastrand::u8(..))
+                } else {
+                    self.brush.or_else(|| editor.draft()?.get(&key).copied())?
+                };
                 if let Some(preview) = &mut self.preview {
                     if preview.state != PreviewState::Applying {
                         preview.corrections.insert(key, color);
@@ -367,7 +394,11 @@ impl Form {
                 return Some(Edit::Color { key, color });
             }
             Message::Mode(mode) => self.mode = mode,
-            Message::Brush(color) => self.brush = Some(color),
+            Message::RandomColor(enabled) => self.random_color = enabled,
+            Message::Brush(color) => {
+                self.random_color = false;
+                self.brush = Some(color);
+            }
             Message::Picker(Interaction::Started) => self.gesture = Gesture::Dragging,
             Message::Picker(Interaction::Finished) => self.gesture = Gesture::Idle,
             Message::Picker(Interaction::Moved)
@@ -409,6 +440,34 @@ mod tests {
             ),
         }));
         editor
+    }
+
+    #[test]
+    fn clear_frame_is_local_and_random_paint_is_sampled_once_per_click() {
+        let editor = editor();
+        let key = editor.capabilities().keys[0].clone();
+        let mut form = Form::default();
+        form.update(Message::Mode(Mode::Paint), &editor);
+        form.start_preview(Look::Rainbow, &editor).unwrap();
+        form.update(Message::Brush([6, 5, 4]), &editor);
+        form.update(Message::Paint(key.clone()), &editor);
+        form.start_preview(Look::Blank, &editor).unwrap();
+        assert!(
+            form.display_colors(&editor)
+                .values()
+                .all(|rgb| *rgb == [0; 3])
+        );
+        form.update(Message::RandomColor(true), &editor);
+        form.update(Message::Paint(key.clone()), &editor);
+        let color = form.display_colors(&editor)[&key];
+        assert_eq!(form.display_colors(&editor)[&key], color);
+        form.update(Message::Brush([9, 8, 7]), &editor);
+        assert!(!form.random_color);
+        form.update(Message::Paint(key.clone()), &editor);
+        assert_eq!(form.display_colors(&editor)[&key], [9, 8, 7]);
+        form.revert_preview();
+        assert_eq!(&form.display_colors(&editor), editor.draft().unwrap());
+        assert!(!editor.dirty());
     }
 
     #[test]

@@ -22,12 +22,52 @@ async function ready(h) {
   await until(() => h.app.view.lighting.editor.draft?.effect === "13" && !h.app.view.lighting.editor.dirty && !h.app.view.busy);
   button(h.root, "Load selected layer").click();
   await until(() => h.app.view.picture.editor.canEdit && h.app.view.picture.editor.draft);
-  assert(h.root.querySelectorAll(".lux-tile").length === 8, "Eight look tiles were not rendered");
+  assert(h.root.querySelectorAll(".lux-tile").length === 9, "Look tiles or Clear frame missing");
 }
 function key(h, label) { return h.app.view.descriptor.keys.find(item => item.label === label && item.visible)?.id; }
 function boardColor(h, id) { return h.root.querySelector(`.keyboard .key[data-key="${id}"]`)?.style.getPropertyValue("--key-color"); }
 
 export const galleryTests = [
+  ["imported PNG renders all colors and can be reverted without sending a frame", async h => {
+    await ready(h);
+    const colors = JSON.parse(codec.picture_looks(1,2,3)).find(item => item.id === "rainbow").colors;
+    const bytes = codec.export_png(JSON.stringify(colors));
+    const file = new File([bytes], "test.png", { type: "image/png" });
+    const input = h.root.querySelector('input[type=file][accept="image/png"]');
+    assert(input && !input.disabled, "Missing PNG import");
+    const writes = () => h.device.calls.filter(call => call.kind === "send" && call.report[0] === 0x0c).length;
+    const before = writes();
+    const dt = new DataTransfer(); dt.items.add(file); input.files = dt.files;
+    input.dispatchEvent(new Event("change", {bubbles:true}));
+    await until(() => h.root.textContent.includes("PNG preview"));
+    for (const [id, color] of Object.entries(colors)) {
+      assert(getComputedStyle(h.root.querySelector(`.keyboard .key[data-key="${id}"]`)).backgroundColor ===
+        `rgb(${color.join(", ")})`, "Artwork color mismatch");
+    }
+    button(h.root, "Revert preview").click(); button(h.root, "Discard changes").click();
+    assert(writes() === before && !h.app.view.picture.editor.dirty, "PNG import wrote to the device");
+  }],
+  ["Clear frame and random brush preview stay local until Apply", async h => {
+    await ready(h);
+    const w = key(h, "W");
+    const before = JSON.stringify(h.app.view.picture.editor.draft);
+    const writes = () => h.device.calls.filter(call => call.kind === "send" && call.report[0] === 0x0c).length;
+    const initial = writes();
+    button(h.root, "Clear frame").click();
+    assert(Object.keys(h.app.view.picture.editor.draft).every(id => boardColor(h, id) === "#000000"), "Frame was not cleared");
+    button(h.root, "Paint").click();
+    const random = [...h.root.querySelectorAll("label")].find(el => el.textContent === "Random color per key");
+    random.querySelector("input").click();
+    const source = Math.random;
+    try {
+      Math.random = () => 0.5;
+      h.root.querySelector(`.keyboard .key[data-key="${w}"]`).click();
+    } finally { Math.random = source; }
+    assert(boardColor(h, w) === "#808080", "Random brush did not paint the preview");
+    button(h.root, "Revert preview").click();
+    button(h.root, "Discard changes").click();
+    assert(writes() === initial && JSON.stringify(h.app.view.picture.editor.draft) === before, "Preview changed saved colors");
+  }],
   ["flat caps preserve RGB, labels, and geometry through a Look preview", async h => {
     const boardKeys = () => [...h.root.querySelectorAll(".keyboard button.key")];
     const bounds = () => new Map(boardKeys().map(key => [key.dataset.key, key.getBoundingClientRect()]));

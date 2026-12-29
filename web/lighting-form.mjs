@@ -5,7 +5,8 @@ import { createHostForm } from "./host-form.mjs";
 export function createLightingForm({ doc, win, runtime, codec, redraw, navigate, confirmDiscard }) {
   const host = createHostForm({ doc, win, runtime, redraw, navigate });
   let showHostLighting = false, paintColor = "#ffffff", paintMode = "Inspect";
-  const looks = { id: null, corrections: {}, replace: false, target: null, connection: null, notice: "", applying: false };
+  let randomColor = false;
+  const looks = { id: null, image: null, corrections: {}, replace: false, target: null, connection: null, notice: "", applying: false };
   const paintedBySelector = new Map();
   let paintedConnection = null, paintBlocked = false;
   let cachedBrush = null, cachedCatalog = [];
@@ -58,7 +59,7 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
   }
   function previewMap(view) {
     if (!looks.id || stale(view) || !armed(view)) return null;
-    const map = completeMap(catalog().find(entry => entry.id === looks.id), view);
+    const map = completeMap(looks.image ?? catalog().find(entry => entry.id === looks.id), view);
     if (!map) return null;
     const result = Object.fromEntries(pictureKeys(view).map(key => [key, [...map[key]]]));
     if (!looks.replace) for (const key of new Set([...paintedKeys(view), ...pendingKeys(view)])) {
@@ -104,11 +105,13 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
     }, !lighting.editor.canSelectEffect || runtime.hostBusy));
   }
 
-  function selectLook(id) {
+  function selectLook(id, image = null) {
     const view = runtime.view;
     if (!armed(view)) { looks.notice = "Load per-key colors first."; redraw(); return; }
-    const entry = catalog().find(item => item.id === id);
+    const entry = image ?? catalog().find(item => item.id === id);
     if (!completeMap(entry, view)) { looks.notice = "Look unavailable for this keyboard."; redraw(); return; }
+    if (image || looks.image || id === "blank" || looks.id === "blank") looks.replace = Boolean(image) || id === "blank";
+    looks.image = image;
     looks.id = id;
     looks.target = selectorContext(view);
     looks.connection = runtime.identity();
@@ -119,6 +122,7 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
 
   function discardLook() {
     looks.id = null;
+    looks.image = null;
     looks.corrections = {};
     looks.replace = false;
     looks.target = null;
@@ -154,7 +158,7 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
           if (looks.replace) painted.clear();
           for (const key of Object.keys(looks.corrections)) painted.add(key);
         }
-        looks.id = null; looks.corrections = {}; looks.replace = false; looks.target = null; looks.connection = null;
+        looks.id = null; looks.image = null; looks.corrections = {}; looks.replace = false; looks.target = null; looks.connection = null;
         looks.notice = "Look sent. No readback.";
       } else {
         if (runtime.isCurrent(target) && before) {
@@ -214,18 +218,55 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
     parent.append(box);
   }
 
+  function pngControls(parent, view) {
+    const disabled = !armed(view) || view.busy || looks.applying || stale(view);
+    const input = node(doc, "input");
+    input.type = "file"; input.accept = "image/png"; input.disabled = disabled || Boolean(looks.id);
+    const connection = runtime.identity(), layer = selectorContext(view);
+    input.addEventListener("change", async () => {
+      const file = input.files[0];
+      if (!file) return;
+      input.value = "";
+      try {
+        if (file.size > 20 * 1024 * 1024) throw new Error("Choose a PNG up to 20 MiB.");
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!runtime.isCurrent(connection) || layer !== selectorContext(runtime.view) ||
+            looks.id || !armed(runtime.view) || runtime.view.busy) {
+          runtime.announce("Layer or preview changed. Choose the PNG again.", true);
+          return;
+        }
+        selectLook("image", {name: "PNG", colors: JSON.parse(codec.preview_png(bytes))});
+      } catch (error) { runtime.announce(String(error), true); }
+    });
+    field(doc, parent, "Preview PNG", input);
+    parent.append(button(doc, "Save PNG", () => {
+      try {
+        const bytes = codec.export_png(JSON.stringify(previewMap(runtime.view) ?? pictureValues(runtime.view)));
+        const link = node(doc, "a");
+        link.href = win.URL.createObjectURL(new Blob([bytes], {type:"image/png"}));
+        link.download = "byakko-colors.png";
+        link.click();
+        win.setTimeout(() => win.URL.revokeObjectURL(link.href), 1000);
+      } catch (error) { runtime.announce(String(error), true); }
+    }, disabled));
+  }
+
+  function brushColor() {
+    return randomColor ? Array.from({length: 3}, () => Math.floor(Math.random() * 256)) : rgb(paintColor);
+  }
+
   function paintKey(key) {
     const view = runtime.view;
     if (!keyboardState(view).pictureMode || paintMode !== "Paint" || paintBlocked || !view.picture?.editor?.canEdit ||
         !view.picture.capabilities.keys.includes(key)) return false;
     if (looks.id) {
       if (stale(view) || !armed(view) || looks.applying) return false;
-      looks.corrections[key] = rgb(paintColor);
+      looks.corrections[key] = brushColor();
       looks.notice = "Look preview changed. Keyboard unchanged.";
       redraw();
     } else {
       const target = runtime.identity(), selector = selectorContext(view);
-      void runtime.edit("picture", { Color: { key, color: rgb(paintColor) } }, true).then(result => {
+      void runtime.edit("picture", { Color: { key, color: brushColor() } }, true).then(result => {
         if (result?.ok && runtime.isCurrent(target) && selectorContext(runtime.view) === selector) paintedKeys(runtime.view).add(key);
       });
     }
@@ -234,7 +275,7 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
 
   function render(panel, view) {
     if (looks.connection && !runtime.isCurrent(looks.connection)) {
-      looks.id = null; looks.corrections = {}; looks.replace = false; looks.target = null;
+      looks.id = null; looks.image = null; looks.corrections = {}; looks.replace = false; looks.target = null;
       looks.connection = null; looks.notice = "";
     }
     const state = view.lighting;
@@ -294,8 +335,15 @@ export function createLightingForm({ doc, win, runtime, codec, redraw, navigate,
       const picker = node(doc, "input"); picker.type = "color"; picker.value = paintColor;
       picker.disabled = looks.applying || paintBlocked || !pictureEditor.canEdit;
       picker.addEventListener("input", () => { paintColor = picker.value; });
-      picker.addEventListener("change", () => { paintColor = picker.value; redraw(); });
+      picker.addEventListener("change", () => { paintColor = picker.value; randomColor = false; redraw(); });
       field(doc, colors, "Brush color", picker);
+      const randomLabel = node(doc, "label", "Random color per key");
+      const random = node(doc, "input");
+      random.type = "checkbox"; random.checked = randomColor; random.disabled = picker.disabled;
+      random.addEventListener("change", () => { randomColor = random.checked; });
+      randomLabel.prepend(random);
+      colors.append(randomLabel);
+      if (view.picture.capabilities.backend_id === "nia87") pngControls(colors, view);
       if (!looks.id) colors.append(actions(doc, pictureEditor, "picture", input => runtime.intent(input), { auto: true }));
       panel.append(colors);
     }

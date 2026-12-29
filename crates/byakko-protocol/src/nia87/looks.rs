@@ -13,9 +13,10 @@ pub enum Look {
     NightDesk,
     GeometricHeart,
     Rainbow,
+    Blank,
 }
 
-pub const ALL: [Look; 8] = [
+pub const ALL: [Look; 9] = [
     Look::Wasd,
     Look::Esdf,
     Look::SynthDusk,
@@ -24,6 +25,7 @@ pub const ALL: [Look; 8] = [
     Look::NightDesk,
     Look::GeometricHeart,
     Look::Rainbow,
+    Look::Blank,
 ];
 
 impl Look {
@@ -37,6 +39,7 @@ impl Look {
             Self::NightDesk => "night",
             Self::GeometricHeart => "heart",
             Self::Rainbow => "rainbow",
+            Self::Blank => "blank",
         }
     }
 
@@ -50,6 +53,7 @@ impl Look {
             Self::NightDesk => "Night Desk",
             Self::GeometricHeart => "Geometric Heart",
             Self::Rainbow => "Rainbow",
+            Self::Blank => "Clear frame",
         }
     }
 
@@ -107,7 +111,7 @@ impl Look {
             Self::Rainbow => [
                 0xff2030, 0xff8000, 0xffdc00, 0x20dc50, 0x00b4ff, 0x4040ff, 0xb420ff,
             ][(x * 7.0) as usize],
-            Self::Wasd | Self::Esdf | Self::PixelVisitor | Self::GeometricHeart => 0,
+            Self::Wasd | Self::Esdf | Self::PixelVisitor | Self::GeometricHeart | Self::Blank => 0,
         };
         let [_, r, g, b] = u32::to_be_bytes(rgb);
         [r, g, b]

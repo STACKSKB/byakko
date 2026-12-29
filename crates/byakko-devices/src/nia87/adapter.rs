@@ -4,6 +4,7 @@ use byakko_core::model::{
     keymap::{Change, State},
     macros,
 };
+pub use byakko_protocol::nia87::adapter::{base_key_default, firmware_summary};
 use byakko_protocol::nia87::adapter::{draft_snapshot, from_snapshot, revision_snapshot};
 use std::{collections::BTreeMap, path::Path};
 

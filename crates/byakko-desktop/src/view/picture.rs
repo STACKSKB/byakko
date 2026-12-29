@@ -19,6 +19,31 @@ use iced::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub fn png_controls<'a>(
+    path: &'a str,
+    preview: bool,
+    idle: bool,
+    style: &'a UiStyle,
+) -> Element<'a, crate::form::files::Message> {
+    use crate::form::files::{Message as File, Operation};
+    use crate::widget::controls::text_input;
+    column![
+        text("Static PNG · Sample key centers or save the displayed colors to a new file."),
+        text_input("PNG file path", path).on_input_maybe(idle.then_some(File::PicturePath)),
+        row![
+            button("Preview PNG").on_press_maybe(
+                (idle && !preview).then_some(File::Begin(Operation::ImportPicture))
+            ),
+            button("Save PNG")
+                .on_press_maybe(idle.then_some(File::Begin(Operation::ExportPicture))),
+        ]
+        .spacing(style.spacing.s)
+        .wrap(),
+    ]
+    .spacing(style.spacing.s)
+    .into()
+}
+
 pub fn board<'a>(
     form: &'a Form,
     descriptor: &'a Descriptor,
@@ -146,7 +171,7 @@ pub fn view<'a>(
             selection = selection
                 .push(text("Device"))
                 .push(swatch::<Message>(device, 18.0, 18.0));
-            if form.preview_look().is_some() && device != shown {
+            if form.has_preview() && device != shown {
                 selection = selection
                     .push(text("Preview"))
                     .push(swatch::<Message>(shown, 18.0, 18.0));
@@ -174,6 +199,11 @@ pub fn view<'a>(
         ]
         .spacing(style.spacing.s)
         .wrap(),
+    );
+    content = content.push(
+        checkbox(form.random_color)
+            .label("Random color per key")
+            .on_toggle_maybe(editable.then_some(Message::RandomColor)),
     );
     if let Some(rgb) = form.color(editor) {
         content = content.push(color_picker::view(
@@ -212,7 +242,7 @@ pub fn view<'a>(
                     .on_toggle_maybe(can_preview.then_some(Message::ReplacePainted)),
             );
         }
-        if form.preview_look().is_some() {
+        if form.has_preview() {
             let applying = form.applying_preview();
             let preview_target = form.target(editor);
             content = content.push(

@@ -503,6 +503,7 @@ fn workspace<'a>(input: View<'a>, wide: bool, size: iced::Size) -> Element<'a, M
                     capture,
                     idle,
                     matches!(input.session.connection(), Connection::Connected { .. }),
+                    byakko_devices::nia87::firmware_summary(input.session),
                     input.style,
                 )
                 .map(Message::Files),
@@ -946,33 +947,72 @@ fn lighting_workspace<'a>(input: View<'a>) -> Element<'a, Message> {
                     .map(Message::Lighting),
                 );
             }
-            detail
-                .push(
-                    view::picture::view(
-                        input.picture,
-                        input.session.descriptor(),
-                        editor,
-                        !input.files_busy
-                            && (!input.session.blocks_editing() || editor.submitted().is_some())
-                            && picture_is_displayed(input.session),
+            detail = detail.push(
+                view::picture::view(
+                    input.picture,
+                    input.session.descriptor(),
+                    editor,
+                    !input.files_busy
+                        && (!input.session.blocks_editing() || editor.submitted().is_some())
+                        && picture_is_displayed(input.session),
+                    idle,
+                    input.style,
+                )
+                .map(Message::Picture),
+            );
+            if editor.capabilities().backend_id == "nia87"
+                && editor.draft().is_some()
+                && editor.status() == &Status::Ready
+                && picture_is_displayed(input.session)
+            {
+                detail = detail.push(
+                    view::picture::png_controls(
+                        &input.files.picture_path,
+                        input.picture.has_preview(),
                         idle,
                         input.style,
                     )
-                    .map(Message::Picture),
-                )
-                .into()
+                    .map(Message::Files),
+                );
+            }
+            detail.into()
         }),
         Some(lighting::Mode::Host(_)) => input.session.lighting().map(|editor| {
-            view::host::view(
+            let problem = editor
+                .capabilities()
+                .host_modes
+                .iter()
+                .find(|mode| Some(&mode.id) == input.host.mode.as_ref())
+                .and_then(|mode| {
+                    byakko_core::workflow::host::check_setting(mode, input.session.settings()).err()
+                });
+            let controls = view::host::view(
                 input.host,
                 editor,
-                idle,
+                idle && problem.is_none(),
                 input.host_preparing,
                 input.session.host().phase(),
                 input.audio_active,
                 input.style,
             )
-            .map(Message::Host)
+            .map(Message::Host);
+            if let Some(reason) =
+                problem.filter(|_| input.session.host().is_idle() && !input.host_preparing)
+            {
+                column![
+                    text(reason),
+                    button("Open Settings").on_press_maybe(
+                        input
+                            .editing_allowed()
+                            .then_some(Message::Page(Page::Settings))
+                    ),
+                    controls
+                ]
+                .spacing(input.style.spacing.s)
+                .into()
+            } else {
+                controls
+            }
         }),
         _ => input.session.lighting().map(|editor| {
             view::lighting::view(input.lighting, editor, editable, idle, input.style)

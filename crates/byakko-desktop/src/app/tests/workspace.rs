@@ -330,6 +330,118 @@ fn frame(app: &App, width: u32, height: u32, name: &str) -> BTreeMap<String, Rec
 }
 
 #[test]
+fn picture_png_round_trip_is_a_local_preview_and_never_overwrites() {
+    use super::notifications::rendered_text;
+    let mut app = fixture();
+    let _ = app.update(Message::Lighting(lighting::Message::Mode(
+        lighting::Mode::PerKey,
+    )));
+    let path = std::env::temp_dir().join(format!("byakko-preview-{}.png", fastrand::u64(..)));
+    let _ = app.update(Message::Files(files::Message::PicturePath(
+        path.display().to_string(),
+    )));
+    let _ = app.update(Message::Picture(picture::Message::Preview(Look::Rainbow)));
+    let expected = app.picture.display_colors(app.session.picture().unwrap());
+    assert!(rendered_text(&app).iter().any(|label| label == "Save PNG"));
+    for _ in 0..2 {
+        let result = app.file_job(files::Operation::ExportPicture).unwrap().run();
+        let _ = app.update(Message::FileComplete(result));
+    }
+    assert!(!app.notice.starts_with("Saved"));
+    let _ = app.update(Message::Picture(picture::Message::RevertPreview));
+    let result = app.file_job(files::Operation::ImportPicture).unwrap().run();
+    let _ = app.update(Message::FileComplete(result));
+    std::fs::remove_file(path).unwrap();
+    let editor = app.session.picture().unwrap();
+    assert_eq!(app.picture.display_colors(editor), expected);
+    assert!(app.picture.has_preview());
+    assert!(!editor.dirty());
+    assert!(!app.session.busy());
+    assert!(
+        rendered_text(&app)
+            .iter()
+            .any(|label| label == "Apply look")
+    );
+    let _ = app.update(Message::Picture(picture::Message::RevertPreview));
+    assert!(!app.picture.has_preview());
+}
+
+#[test]
+fn follow_links_to_settings_before_capture_when_backlight_is_unknown() {
+    use super::notifications::{click_text, rendered_text};
+    let mut app = fixture();
+    let modes = app
+        .session
+        .lighting()
+        .unwrap()
+        .capabilities()
+        .host_modes
+        .clone();
+    assert!(!modes.is_empty());
+    for mode in modes {
+        let _ = app.update(Message::Lighting(lighting::Message::Mode(
+            lighting::Mode::Host(mode.id),
+        )));
+        assert!(
+            rendered_text(&app)
+                .iter()
+                .any(|line| line == "Read Backlight before host lighting")
+        );
+        assert!(click_text(&app, "Start").is_empty());
+        let messages = click_text(&app, "Open Settings");
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::Page(Page::Settings)]
+        ));
+        for message in messages {
+            let _ = app.update(message);
+        }
+        assert_eq!(app.page, Page::Settings);
+        assert!(!app.session.busy());
+    }
+}
+
+#[test]
+fn reset_key_stages_only_the_selected_base_position() {
+    use super::notifications::{click_text, rendered_text};
+
+    let mut app = fixture();
+    let mut remap = |slot: &str| {
+        let _ = app.update(Message::Keys(keymap::Message::Key(slot.into())));
+        let index = app
+            .session
+            .descriptor()
+            .actions
+            .iter()
+            .position(|choice| choice.action == Action::Key(0x68))
+            .unwrap();
+        let _ = app.update(Message::Keys(keymap::Message::Assign(index)));
+    };
+    remap("slot-009");
+    remap("slot-004");
+    let before = app.session.keymap().baseline().cloned();
+    let messages = click_text(&app, "Reset key");
+    assert!(matches!(
+        messages.as_slice(),
+        [Message::Keys(keymap::Message::ResetKey)]
+    ));
+    for message in messages {
+        let _ = app.update(message);
+    }
+    let draft = app.session.keymap().draft().unwrap();
+    assert_eq!(draft["base"]["slot-004"], Action::Key(225));
+    assert_eq!(draft["base"]["slot-009"], Action::Key(0x68));
+    assert_eq!(app.session.keymap().baseline(), before.as_ref());
+    assert!(!app.session.busy());
+    assert!(click_text(&app, "Reset key").is_empty());
+    let _ = app.update(Message::Keys(keymap::Message::Layer("fn".into())));
+    assert!(!rendered_text(&app).iter().any(|s| s == "Reset key"));
+    let draft = app.session.keymap().draft().cloned();
+    let _ = app.update(Message::Keys(keymap::Message::ResetKey));
+    assert_eq!(app.session.keymap().draft(), draft.as_ref());
+}
+
+#[test]
 fn nia87_stage_stays_fixed_across_workflows() {
     for (w, h) in [
         (1440, 900),

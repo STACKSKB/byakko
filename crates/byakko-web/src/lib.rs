@@ -48,6 +48,19 @@ pub fn picture_looks(red: u8, green: u8, blue: u8) -> String {
     Value::Array(catalog).to_string()
 }
 
+#[wasm_bindgen]
+pub fn preview_png(bytes: &[u8]) -> Result<String, JsValue> {
+    let colors =
+        byakko_protocol::nia87::artwork::decode(bytes).map_err(|e| JsValue::from_str(&e))?;
+    serde_json::to_string(&colors).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen]
+pub fn export_png(colors: &str) -> Result<Vec<u8>, JsValue> {
+    let colors = serde_json::from_str(colors).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    byakko_protocol::nia87::artwork::encode(&colors).map_err(|e| JsValue::from_str(&e))
+}
+
 #[derive(Clone, Copy)]
 enum Read {
     Identity,

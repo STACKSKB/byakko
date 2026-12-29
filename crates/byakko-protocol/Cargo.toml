@@ -8,5 +8,6 @@ description = "Portable Nia87 report codecs for Byakko"
 
 [dependencies]
 byakko-core = { path = "../byakko-core" }
+png = "0.17"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }

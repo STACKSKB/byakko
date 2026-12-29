@@ -63,6 +63,14 @@ pub fn view<'a>(
         text(format!(" · {}", form.layer)).size(style.type_scale.body),
     ]
     .spacing(style.spacing.xs);
+    if let Some(default) = form.key_default(descriptor) {
+        toolbar = toolbar.push(
+            button("Reset key").on_press_maybe(
+                (editable && form.selected_action(editor) != Some(&default.action))
+                    .then_some(Message::Keys(keymap::Message::ResetKey)),
+            ),
+        );
+    }
     if editor.dirty() {
         toolbar = toolbar
             .push(

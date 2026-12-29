@@ -236,6 +236,16 @@ impl BrowserSession {
                     .stage_picture_snapshot(&parse_field(intent, "snapshot")?)?;
                 return Ok(ResultValue::done());
             }
+            "stageKeyDefault" => {
+                let change = adapter::base_key_default(
+                    self.session.descriptor(),
+                    required_str(intent, "layer")?,
+                    required_str(intent, "key")?,
+                )
+                .ok_or("Choose an editable base key")?;
+                self.session.edit(change)?;
+                return Ok(ResultValue::done());
+            }
             "stageTypingPreset" => {
                 let preset = match required_str(intent, "preset")? {
                     "Colemak" => TypingPreset::Colemak,
@@ -399,6 +409,8 @@ impl BrowserSession {
         });
         json!({
             "connection": connection,
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "firmwareSummary": adapter::firmware_summary(session),
             "busy": session.busy(),
             "blocksEditing": session.blocks_editing(),
             "recording": session.recording(),
@@ -667,6 +679,29 @@ mod tests {
         });
         let result: Value = serde_json::from_str(&browser.accept(&completion.to_string())).unwrap();
         assert_eq!(result["outcome"]["kind"], "ignored");
+    }
+
+    #[test]
+    fn key_default_uses_the_selected_position_and_rejects_reserved_keys() {
+        let mut browser = BrowserSession::new().unwrap();
+        load_keymap(&mut browser);
+        let reset = |layer, key| json!({"type":"stageKeyDefault", "layer":layer, "key":key});
+        let result = send(&mut browser, reset("base", "slot-004"));
+        assert_eq!(result["ok"], true);
+        assert!(result["command"].is_null());
+        assert_eq!(
+            result["view"]["keymap"]["draft"]["base"]["slot-004"]["Key"],
+            225
+        );
+        let before = browser.view();
+        for (layer, key) in [
+            ("base", "slot-059"),
+            ("fn", "slot-009"),
+            ("base", "slot-010"),
+        ] {
+            assert_eq!(send(&mut browser, reset(layer, key))["ok"], false);
+            assert_eq!(browser.view(), before);
+        }
     }
 
     #[test]

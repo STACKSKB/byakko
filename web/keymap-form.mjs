@@ -19,6 +19,11 @@ export function createKeymapForm({ doc, runtime, redraw }) {
     const before = bindingLabel(descriptor, editor.baseline?.bindings?.[layer]?.[key], layer, key, macroNames).full;
     const after = bindingLabel(descriptor, editor.draft?.[layer]?.[key], layer, key, macroNames).full;
     selectedCard.append(node(doc, "p", protectedKey ? "Reserved onboard key" : before === after ? after : `${before} → ${after}`, "key-assignment"));
+    if (layer === "base" && selected?.visible && !protectedKey && selected.position != null) {
+      const atDefault = editor.draft?.[layer]?.[key]?.Key === selected.position;
+      selectedCard.append(button(doc, "Reset key", () => void runtime.intent({type: "stageKeyDefault", layer, key}),
+        !editor.canEdit || atDefault));
+    }
     panel.append(selectedCard);
 
     const tools = node(doc, "div", undefined, "key-tools");
@@ -44,6 +49,7 @@ export function createKeymapForm({ doc, runtime, redraw }) {
       });
       select.value = "";
       select.addEventListener("change", () => {
+        if (select.value === "") return;
         const action = descriptor.actions[Number(select.value)]?.action;
         if (action) void runtime.edit("keymap", { layer, key, action });
       });

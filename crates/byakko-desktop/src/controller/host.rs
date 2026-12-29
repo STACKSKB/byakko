@@ -93,6 +93,7 @@ impl Controller {
             .iter()
             .find(|mode| Some(&mode.id) == form.mode.as_ref())
             .ok_or("Select a host lighting mode")?;
+        byakko_core::workflow::host::check_setting(mode, session.settings())?;
         self.last_run = Some(Run::new(session, transport, mode, form.setting.clone()));
         let sampler = (self.prepare)(mode.source, form.screen.clone())
             .inspect_err(|_| self.record(RunOutcome::SourceFailed))?;

@@ -35,6 +35,26 @@ pub fn key_id(slot: usize) -> String {
     format!("slot-{slot:03}")
 }
 
+/// The Nia87 base matrix uses the physical usage for each ordinary ANSI key.
+/// A physical position alone does not describe its Fn-layer assignment.
+pub fn base_key_default(descriptor: &Descriptor, layer: &str, key: &str) -> Option<Change> {
+    if descriptor.backend_id != BACKEND_ID || layer != LAYERS[0] {
+        return None;
+    }
+    let usage = descriptor
+        .keys
+        .iter()
+        .find(|k| k.id == key && k.visible)?
+        .position?;
+    let change = Change {
+        layer: layer.into(),
+        key: key.into(),
+        action: Action::Key(usage),
+    };
+    byakko_core::validation::keymap::validate_edit(descriptor, &change).ok()?;
+    Some(change)
+}
+
 fn preset_id(bytes: [u8; 4]) -> String {
     format!(
         "{BACKEND_ID}:{:02X}{:02X}{:02X}{:02X}",
@@ -282,6 +302,26 @@ pub fn revision_snapshot(state: &State) -> Result<Snapshot, String> {
     Ok(snapshot)
 }
 
+/// Only identify a board from a verified keymap for the current connection.
+pub fn firmware_summary(session: &byakko_core::session::Session) -> Option<String> {
+    if session.descriptor().backend_id != BACKEND_ID
+        || !matches!(
+            session.connection(),
+            byakko_core::session::Connection::Connected { .. }
+        )
+        || session.keymap().status() != &byakko_core::editor::Status::Ready
+    {
+        return None;
+    }
+    let id = revision_snapshot(session.keymap().baseline()?)
+        .ok()?
+        .identity();
+    Some(format!(
+        "Nia87 · Firmware 0x{:04X} · Profile {}",
+        id.firmware, id.profile
+    ))
+}
+
 /// Translate a complete state into a raw snapshot, retaining identity and every reserved slot.
 pub fn to_snapshot(state: &State) -> Result<Snapshot, String> {
     let descriptor = descriptor();
@@ -348,6 +388,37 @@ pub fn draft_snapshot(expected: &State, changes: &[Change]) -> Result<Snapshot, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_is_a_single_base_edit_from_the_physical_position() {
+        let descriptor = descriptor();
+        let mut count = 0;
+        for key in &descriptor.keys {
+            assert!(base_key_default(&descriptor, "fn", &key.id).is_none());
+            let change = base_key_default(&descriptor, "base", &key.id);
+            if !key.visible || !key.writable {
+                assert!(change.is_none());
+                continue;
+            }
+            let change = change.unwrap();
+            let [0, 0, usage, 0] = raw_from_action(&change.action).unwrap() else {
+                panic!("Expected an ordinary key");
+            };
+            assert_eq!(change.key, key_id(board::slot_for_usage(usage).unwrap()));
+            count += 1;
+        }
+        assert_eq!(count, 86);
+        let expected = snapshot();
+        let state = from_snapshot(&expected).unwrap();
+        for (slot, usage) in [(9, 4), (4, 225), (71, 228), (91, 72)] {
+            let change = base_key_default(&descriptor, "base", &key_id(slot)).unwrap();
+            let mut after = expected.clone();
+            after.base[slot] = [0, 0, usage, 0];
+            assert_eq!(draft_snapshot(&state, &[change]).unwrap(), after);
+        }
+        assert!(base_key_default(&descriptor, "base", "missing").is_none());
+    }
+
     #[test]
     fn typing_presets_cover_real_nia87_positions() {
         use byakko_core::editor::keymap_presets::{TypingPreset, plan};

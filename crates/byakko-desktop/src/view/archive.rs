@@ -16,9 +16,14 @@ pub fn view<'a>(
     capture: &'a Capture,
     idle: bool,
     connected: bool,
+    firmware: Option<String>,
     style: &'a UiStyle,
 ) -> Element<'a, Message> {
     let mut content = column![
+        text(match firmware {
+            Some(details) => format!("Byakko {} · {details}", env!("CARGO_PKG_VERSION")),
+            None => concat!("Byakko ", env!("CARGO_PKG_VERSION")).to_owned(),
+        }),
         text("Save to an existing folder or enter a new file path. Leave blank to use Byakko’s captures folder."),
         text_input("Folder or new file path (optional)", &form.archive_path).on_input_maybe(idle.then_some(Message::ArchivePath)),
         text("Session report").size(style.type_scale.section_title),

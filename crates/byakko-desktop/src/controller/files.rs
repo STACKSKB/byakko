@@ -1,10 +1,11 @@
 //! One local file job at a time. Core validates imported programs; files never write HID.
 use crate::form::files::{Form, Operation};
+use byakko_core::editor::picture::Colors;
 use byakko_core::{
     model::macros::{Choice, Document},
     session::{Connection, Session},
 };
-use byakko_devices::storage;
+use byakko_devices::{nia87::artwork, storage};
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -17,6 +18,7 @@ pub struct Ticket {
 
 #[derive(Clone, Debug)]
 pub enum Value {
+    Picture { colors: Colors, context: Vec<u8> },
     Imported(Document),
     Labels(Option<BTreeMap<String, String>>),
     SavedLabels(BTreeMap<String, String>),
@@ -32,6 +34,7 @@ pub struct Completion {
 }
 
 pub enum Accepted {
+    Picture(Colors),
     Imported(String),
     Finished(String),
 }
@@ -116,6 +119,7 @@ impl Files {
         &mut self,
         operation: Operation,
         session: &Session,
+        picture: &crate::form::picture::Form,
         report: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<Job, String> {
         if self.busy() || session.busy() || session.recording() {
@@ -123,6 +127,46 @@ impl Files {
         }
         let slot = session.macros().map(|editor| editor.slot().to_owned());
         let work: Box<dyn FnOnce() -> Result<Value, String> + Send> = match operation {
+            Operation::ImportPicture | Operation::ExportPicture => {
+                let editor = session
+                    .picture()
+                    .filter(|editor| {
+                        editor.capabilities().backend_id == "nia87"
+                            && editor.draft().is_some()
+                            && editor.status() == &byakko_core::editor::Status::Ready
+                    })
+                    .ok_or("Load per-key colors first")?;
+                let path = path(&self.form.picture_path)?;
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                {
+                    return Err("Enter a file path ending in .png".into());
+                }
+                if operation == Operation::ImportPicture {
+                    if picture.has_preview() {
+                        return Err("Apply or revert the current preview first".into());
+                    }
+                    let context = editor
+                        .baseline()
+                        .ok_or("Read colors first")?
+                        .context_revision
+                        .clone();
+                    Box::new(move || {
+                        let bytes = storage::read_bytes(&path, artwork::MAX_BYTES as u64)?;
+                        Ok(Value::Picture {
+                            colors: artwork::decode(&bytes)?,
+                            context,
+                        })
+                    })
+                } else {
+                    let colors = picture.display_colors(editor);
+                    Box::new(move || {
+                        storage::write_new(&path, &artwork::encode(&colors)?)?;
+                        Ok(Value::Exported)
+                    })
+                }
+            }
             Operation::ImportMacro => {
                 let editor = session.macros().ok_or("Macros are unavailable")?;
                 if editor.status() != &byakko_core::editor::Status::Ready
@@ -214,14 +258,23 @@ impl Files {
         if completion.ticket.operation == Operation::LoadLabels {
             self.labels_loaded = true;
         }
-        if completion.ticket.operation == Operation::ImportMacro
-            && completion.ticket.connection != *session.connection()
+        if matches!(
+            completion.ticket.operation,
+            Operation::ImportMacro | Operation::ImportPicture
+        ) && completion.ticket.connection != *session.connection()
         {
             return Some(Err(
                 "Connection changed during file work; no imported data was staged.".into(),
             ));
         }
         let result = completion.result.and_then(|value| match (completion.ticket.operation, value) {
+            (Operation::ImportPicture, Value::Picture { colors, context }) => {
+                if session.picture().and_then(|editor| editor.baseline()).is_none_or(|b| b.context_revision != context) {
+                    return Err("Layer changed during PNG import. Load the selected layer and try again.".into());
+                }
+                Ok(Accepted::Picture(colors))
+            }
+            (Operation::ExportPicture, Value::Exported) => Ok(Accepted::Finished("Saved per-key colors to a new PNG.".into())),
             (Operation::ImportMacro, Value::Imported(document)) => {
                 let slot = completion.ticket.slot.ok_or("Macro import has no selected slot")?;
                 if session.macros().is_none_or(|editor| editor.slot() != slot) {
@@ -354,7 +407,12 @@ mod tests {
         storage::macros::save_new(path, document).unwrap();
         files.form.macro_path = path.display().to_string();
         files
-            .begin(Operation::ImportMacro, session, || unreachable!())
+            .begin(
+                Operation::ImportMacro,
+                session,
+                &Default::default(),
+                || unreachable!(),
+            )
             .unwrap()
     }
     fn accept(files: &mut Files, session: &mut Session, job: Job) -> Accepted {
@@ -430,7 +488,12 @@ mod tests {
         fs::write(&corrupt, b"{").unwrap();
         files.form.macro_path = corrupt.display().to_string();
         let job = files
-            .begin(Operation::ImportMacro, &session, || unreachable!())
+            .begin(
+                Operation::ImportMacro,
+                &session,
+                &Default::default(),
+                || unreachable!(),
+            )
             .unwrap();
         assert!(files.accept(job.run(), &mut session).unwrap().is_err());
         assert_eq!(session.macros().unwrap().draft(), draft.as_ref());
@@ -448,7 +511,12 @@ mod tests {
         files.form.rename("Greeting", "Saved greeting".into());
         let draft = session.macros().unwrap().draft().cloned();
         let job = files
-            .begin(Operation::ExportMacro, &session, || unreachable!())
+            .begin(
+                Operation::ExportMacro,
+                &session,
+                &Default::default(),
+                || unreachable!(),
+            )
             .unwrap();
         let completion = job.run();
         session.disconnect().unwrap();
@@ -463,7 +531,12 @@ mod tests {
         let before = fs::read(&path).unwrap();
         files.form.rename("Greeting", "Must not replace".into());
         let job = files
-            .begin(Operation::ExportMacro, &session, || unreachable!())
+            .begin(
+                Operation::ExportMacro,
+                &session,
+                &Default::default(),
+                || unreachable!(),
+            )
             .unwrap();
         assert!(files.accept(job.run(), &mut session).unwrap().is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
@@ -516,14 +589,24 @@ mod tests {
         let mut files = Files::new(&session, Some(directory.clone()));
         assert!(files.needs_labels());
         let job = files
-            .begin(Operation::LoadLabels, &session, || unreachable!())
+            .begin(
+                Operation::LoadLabels,
+                &session,
+                &Default::default(),
+                || unreachable!(),
+            )
             .unwrap();
         accept(&mut files, &mut session, job);
         assert!(!files.needs_labels());
         assert!(!files.form.labels_dirty());
         files.form.rename("Greeting", "First".into());
         let job = files
-            .begin(Operation::SaveLabels, &session, || unreachable!())
+            .begin(
+                Operation::SaveLabels,
+                &session,
+                &Default::default(),
+                || unreachable!(),
+            )
             .unwrap();
         files.form.rename("Greeting", "Newer".into());
         accept(&mut files, &mut session, job);
@@ -532,13 +615,23 @@ mod tests {
         assert_eq!(files.form.saved_names["Greeting"], "First");
         let mut reopened = Files::new(&session, Some(directory.clone()));
         let job = reopened
-            .begin(Operation::LoadLabels, &session, || unreachable!())
+            .begin(
+                Operation::LoadLabels,
+                &session,
+                &Default::default(),
+                || unreachable!(),
+            )
             .unwrap();
         accept(&mut reopened, &mut session, job);
         assert_eq!(reopened.form.name("Greeting"), "First");
         assert!(!reopened.form.labels_dirty());
         let job = files
-            .begin(Operation::SaveLabels, &session, || unreachable!())
+            .begin(
+                Operation::SaveLabels,
+                &session,
+                &Default::default(),
+                || unreachable!(),
+            )
             .unwrap();
         accept(&mut files, &mut session, job);
         assert!(!files.form.labels_dirty());

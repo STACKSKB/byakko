@@ -8,6 +8,7 @@ export function createDiagnosticsForm({doc, win, runtime}) {
     downloaded: () => runtime.announce("Archive download requested. The captured JSON remains visible for copying.")});
   function render(panel, view) {
     panel.append(node(doc, "h2", "Diagnostics"),
+      node(doc, "p", [`Byakko ${view.appVersion}`, view.firmwareSummary].filter(Boolean).join(" · ")),
       node(doc, "p", "Capture the keyboard's native configuration for inspection or export. This is read-only; archives cannot be imported or restored here.", "muted"));
     const archive = view.archive;
     if (!archive) { panel.append(node(doc, "p", "This keyboard does not advertise diagnostic archives.", "muted")); return; }

@@ -129,6 +129,7 @@ pub fn report(
             "last_discovery": discovery,
             "manual_read_required": session.requires_manual_read(),
             "keymap_status": status(session.keymap().status()),
+            "firmware_summary": byakko_devices::nia87::firmware_summary(session),
             "cached_lighting": cached_lighting(session),
             "configuration_capture": capture,
         },

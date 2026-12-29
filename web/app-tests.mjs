@@ -3,7 +3,7 @@
 import * as codec from "./pkg/byakko_web.js";
 import { createDiscardDialog } from "./discard-dialog.mjs";
 import { mount } from "./app.mjs";
-import { TestDevice, TestStore } from "./test-device.mjs";
+import { ReceiverDevice, TestDevice, TestStore } from "./test-device.mjs";
 import { galleryTests } from "./lighting-gallery-tests.mjs";
 await codec.default();
 
@@ -43,9 +43,9 @@ function contrastRatio(first, second) {
   const a = luminance(first), b = luminance(second);
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
-async function harness(run) {
+async function harness(run, Device = TestDevice) {
   const root = document.getElementById("fixture");
-  const device = new TestDevice();
+  const device = new Device();
   const storage = new TestStore();
   storage.macroNames = async () => ({});
   storage.saveMacroName = async () => {};
@@ -373,11 +373,20 @@ const tests = [
     h.root.querySelector('button.key[aria-label="A"]').click();
     const select = fieldControl(h.root, "Action");
     const action = [...select.options].find(option => option.textContent === "F13");
+    change(select, "");
+    assert(!h.app.view.keymap.dirty, "Empty choice staged the first action");
     change(select, action.value);
     assert(h.app.view.keymap.dirty, "Action control did not stage a binding");
     button(h.root, "Save").click(); await until(() => !h.app.view.busy && !h.app.view.keymap.dirty);
     assert(h.device.calls.some(call => call.kind === "send" && call.report[0] === 0x13), "Remap did not reach the selected simulated device");
     assert(h.root.querySelector('button.key[aria-label="A · F13"]'), "Saved mapped legend missing");
+    const sends = () => h.device.calls.filter(call => call.kind === "send" && call.report[0] === 0x13).length;
+    const beforeReset = sends();
+    button(h.root, "Reset key").click();
+    assert(h.app.view.keymap.dirty && h.app.view.keymap.draft.base["slot-009"].Key === 4, "Reset did not stage A");
+    assert(sends() === beforeReset, "Reset wrote before Save");
+    button(h.root, "Save").click(); await until(() => !h.app.view.busy && !h.app.view.keymap.dirty);
+    assert(sends() === beforeReset + 1 && h.root.querySelector('button.key[aria-label="A"]'), "Base key was not restored");
   }],
   ["shortcut tab stages one selected key before saving", async h => {
     button(h.root, "Keymap").click();
@@ -455,8 +464,42 @@ const tests = [
     const restoration = writes.at(-1)?.report;
     assert(restoration?.[0] === 0x07 && JSON.stringify(restoration.slice(1,8)) === JSON.stringify(original.slice(1,8)), "Stop did not send the onboard restoration report");
   }],
+  ["receiver Follow controls require Backlight and restore after screen and music capture", async h => {
+    button(h.root, "Lighting").click();
+    const select = id => {
+      const control = fieldControl(h.root, "Lighting mode");
+      assert(!control.disabled, "Lighting mode is unavailable");
+      change(control, `host:${id}`);
+    };
+    select("screen-average");
+    assert(h.root.querySelector(".host-card .primary")?.disabled, "Capture allowed before reading Backlight");
+    button(h.root, "Open Settings").click();
+    await until(() => h.app.view.settings.editor.status === "Ready");
+    button(h.root, "Lighting").click();
+    const original = [...h.device.keyboard.lighting];
+    for (const id of ["screen-average", "music-follow-2", "music-follow-3"]) {
+      select(id);
+      const music = id !== "screen-average";
+      h.device.calls.length = 0;
+      button(h.root, "Start host lighting").click();
+      await until(() => h.app.view.host.phase === "Active");
+      if (music) {
+        change(fieldControl(h.root, "Brightness · 4"), "2");
+        await until(() => h.device.keyboard.lighting[3] === 2);
+      }
+      button(h.root, "Stop and restore").click();
+      await until(() => h.app.view.host.phase === "Idle");
+      const frames = h.device.calls.filter(call => [0xfe, 0x0d, 0x0e].includes(call.report?.[0]));
+      assert(frames.length === 2 && frames[0].report[0] === 0xfe && frames[0].report[1] === (music ? 16 : 8) &&
+        frames[1].report[0] === (music ? 0x0d : 0x0e), `Missing receiver frame for ${id}`);
+      assert(h.captures.at(-1).stopped, `Still capturing for ${id}`);
+      assert(JSON.stringify([...h.device.keyboard.lighting]) === JSON.stringify(original), `Failed to restore after ${id}`);
+    }
+  }, ReceiverDevice],
   ["diagnostic controls capture and show exact archive JSON", async h => {
-    button(h.root, "Diagnostics").click(); button(h.root, "Capture archive").click();
+    button(h.root, "Diagnostics").click();
+    assert(h.root.textContent.includes("Nia87 · Firmware 0x0100 · Profile 0"), "Missing cached firmware details");
+    button(h.root, "Capture archive").click();
     await until(() => h.app.view.archive.status.kind === "ready");
     button(h.root, "Review / export JSON").click(); await tick();
     const input = h.root.querySelector('textarea[aria-label="Native archive JSON"]');
@@ -560,8 +603,8 @@ document.getElementById("run").addEventListener("click", async event => {
   const output = document.getElementById("results");
   output.textContent = "";
   let passed = 0;
-  for (const [name, run] of tests) {
-    try { await harness(run); passed++; output.textContent += `PASS ${name}\n`; }
+  for (const [name, run, Device] of tests) {
+    try { await harness(run, Device); passed++; output.textContent += `PASS ${name}\n`; }
     catch (error) { output.textContent += `FAIL ${name}: ${error.message}\n`; }
   }
   output.textContent += `${passed}/${tests.length} passed`;

@@ -15,6 +15,7 @@ pub enum Message {
     Catalog(catalog::Message),
     Shortcut(shortcut::Message),
     Assign(usize),
+    ResetKey,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Pane {
@@ -65,6 +66,10 @@ impl Form {
             .draft()?
             .get(&self.layer)?
             .get(self.selected.as_deref()?)
+    }
+    pub fn key_default(&self, descriptor: &Descriptor) -> Option<Change> {
+        let (layer, key) = self.target()?;
+        byakko_devices::nia87::base_key_default(descriptor, layer, key)
     }
     pub fn sync_shortcut(&mut self, editor: &Editor<KeymapRules>) {
         let action = editor
@@ -121,6 +126,12 @@ impl Form {
                 if let Ok(Some(action)) = self.shortcut.update(message, caps) {
                     return self.change(action).map(|change| Some(Intent::Edit(change)));
                 }
+            }
+            Message::ResetKey => {
+                let change = self
+                    .key_default(descriptor)
+                    .ok_or("Choose an editable base key")?;
+                return Ok(Some(Intent::Edit(change)));
             }
             Message::Assign(index) => {
                 let action = descriptor

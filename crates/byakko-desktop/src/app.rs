@@ -663,6 +663,7 @@ impl App {
         }
         match message {
             files::Message::MacroPath(path) => self.files.form.macro_path = path,
+            files::Message::PicturePath(path) => self.files.form.picture_path = path,
             files::Message::ArchivePath(path) => self.files.form.archive_path = path,
             files::Message::Name(name) => {
                 if let Some(editor) = self.session.macros() {
@@ -683,9 +684,14 @@ impl App {
         &mut self,
         operation: files::Operation,
     ) -> Result<crate::controller::files::Job, String> {
-        self.files.begin(operation, &self.session, || {
-            crate::controller::diagnostics::report(&self.session, &self.link, self.host.last_run())
-        })
+        self.files
+            .begin(operation, &self.session, &self.picture, || {
+                crate::controller::diagnostics::report(
+                    &self.session,
+                    &self.link,
+                    self.host.last_run(),
+                )
+            })
     }
 
     fn begin_file(&mut self, operation: files::Operation) -> Task<Message> {
@@ -710,6 +716,17 @@ impl App {
                 self.closing = Closing::Open;
                 self.notice = reason;
                 return Task::none();
+            }
+            Some(Ok(FileAccepted::Picture(colors))) => {
+                let result = self
+                    .session
+                    .picture()
+                    .filter(|_| view::application::picture_is_displayed(&self.session))
+                    .ok_or("Load the selected layer and try again.".to_owned())
+                    .and_then(|editor| self.picture.preview_frame(None, colors, editor));
+                self.notice = result.err().unwrap_or_else(|| {
+                    "PNG preview ready. Apply look to send it to the keyboard.".into()
+                });
             }
             Some(Ok(FileAccepted::Imported(notice))) => {
                 self.notice = notice;
@@ -1221,7 +1238,7 @@ impl App {
         if self.has_unsaved_changes()
             || self.autosave.pending()
             || self.macros.composer != macros::Composer::Closed
-            || self.picture.preview_look().is_some()
+            || self.picture.has_preview()
         {
             self.transport_switch = Some(id);
             return Task::none();
