@@ -1,8 +1,7 @@
 # Nia87 controls compared with Driver 2.1.97
 
-This comparison covers the selected stock Nia87 and the source tree after
-v0.0.5. See the [acceptance ledger](parity-status.md) for earlier hardware
-observations. The downloaded v0.0.5 binaries predate the additions below.
+This comparison covers the selected stock Nia87 and Byakko v0.0.6 Alpha.
+See the [acceptance ledger](parity-status.md) for earlier hardware observations.
 
 ## What the driver actually offers
 

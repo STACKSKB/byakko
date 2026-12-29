@@ -1,4 +1,4 @@
-# Byakko — v0.0.5 Alpha
+# Byakko — v0.0.6 Alpha
 
 Byakko configures the **Menel Nia87** over wired USB, its 2.4 GHz receiver or Bluetooth
 on Windows and Linux. Built with Rust and Iced, it uses the keyboard's stock
@@ -8,8 +8,8 @@ service is needed.
 **This is experimental alpha software.** Hardware validation is still in
 progress, and recovery from every failed write is not guaranteed. The current
 application is on [`master`](https://github.com/STACKSKB/byakko/tree/master).
-See the [v0.0.5 alpha release notes](docs/release-notes-v0.0.5.md) for package and launch instructions.
-For changes since that build, see the [Nia87 driver comparison](docs/nia87-parity.md).
+See the [v0.0.6 alpha release notes](docs/release-notes-v0.0.6.md) for package and launch instructions.
+For tested controls and hardware limitations, see the [Nia87 driver comparison](docs/nia87-parity.md).
 
 ## What it does
 
